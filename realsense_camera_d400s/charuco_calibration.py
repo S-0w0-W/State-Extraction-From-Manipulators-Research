@@ -75,8 +75,8 @@ class CharucoCalibrate:
         if not os.path.isdir(marked_loc): os.makedirs(marked_loc)
         cv2.imwrite(os.path.join(marked_loc, save_name + '.jpg'), img_copy)
 
-      return charuco_corners, charuco_ids
-    return [], []
+      return charuco_corners, charuco_ids, img_copy
+    return [], [], []
 
   def calibrate_list(self, images: list):
     all_corners, all_ids = []
@@ -94,7 +94,7 @@ class CharucoCalibrate:
         dist_coeffs
       )
   
-  def get_calibration(self, type, all_corners, all_corner_ids):
+  def get_calibration(self, type, all_corners, all_corner_ids, image = None, save_loc = None):
     camera_matrix = np.eye(3, dtype=np.float32)  # Identity matrix (3x3)
     dist_coeffs = np.zeros((5, 1), dtype=np.float32)  # Distortion coefficients (5x1)
     (ret, camera_matrix, dist_coeffs, rvecs, tvecs) = cv2.aruco.calibrateCameraCharuco(
@@ -112,7 +112,16 @@ class CharucoCalibrate:
       # Project 3D object points to 2D image plane
       relevent_points = np.array([all_obj_points[id] for id in all_corner_ids[i]], dtype=np.float32)
       projected_points, _ = cv2.projectPoints(relevent_points, rvecs[i], tvecs[i], camera_matrix, dist_coeffs)
-      
+
+      # Check if charuco_corners is valid before drawing
+      if projected_points is not None and all_corner_ids[i] is not None and len(projected_points) > 0 and image is not None and save_loc is not None:
+        projected_corners_image = image.copy()
+        cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, all_corner_ids[i], (0, 0, 255))
+
+        projected_img_loc = save_loc + "/projected"
+        if not os.path.isdir(projected_img_loc): os.makedirs(projected_img_loc)
+        cv2.imwrite(os.path.join(projected_img_loc, str(i) + '.jpg'), projected_corners_image)
+
       # Compute the per-point error (Euclidean distance)
       error = cv2.norm(all_corners[i], projected_points, cv2.NORM_L2) / len(projected_points)
       total_error += error
@@ -143,3 +152,27 @@ class CharucoCalibrate:
       "E": E,
       "F": F
     }
+  
+  def getReprojectionError(self, corners, camera_matrix, distortion_coeff, image, ):
+    # retval, rvecs, tvecs = cv2.solvePnP(self.)
+
+    rvecs, tvecs, _objPoints = cv2.aruco.estimatePoseSingleMarkers(corners, self.MARKER_LENGTH, camera_matrix, distortion_coeff)
+    projected_points, _ = cv2.projectPoints(_objPoints, rvecs, tvecs, camera_matrix, distortion_coeff)
+
+    # Check if charuco_corners is valid before drawing
+    if projected_points is not None and all_corner_ids[i] is not None and len(projected_points) > 0 and image is not None and save_loc is not None:
+      projected_corners_image = image.copy()
+      cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, all_corner_ids[i], (0, 0, 255))
+
+      projected_img_loc = save_loc + "/projected"
+      if not os.path.isdir(projected_img_loc): os.makedirs(projected_img_loc)
+      cv2.imwrite(os.path.join(projected_img_loc, str(i) + '.jpg'), projected_corners_image)
+
+    # Compute the per-point error (Euclidean distance)
+    error = cv2.norm(all_corners[i], projected_points, cv2.NORM_L2) / len(projected_points)
+    total_error += error
+    total_points += 1
+
+    # Compute the final mean reprojection error
+    mean_error = total_error / total_points
+    

@@ -17,7 +17,7 @@ class RealSenseCameraData:
     
     device = pipeline_profile.get_device()
     depth_sensor = device.query_sensors()[0]
-    set_emitter = 1
+    set_emitter = 0
     depth_sensor.set_option(rs.option.emitter_enabled, set_emitter)
 
     imgCount = 0
@@ -54,7 +54,7 @@ class RealSenseCameraData:
         break
 
       if cv2.waitKey(33) == ord(' '):
-        if save_loc and not os.path.isdir(save_loc): os.mkdir(save_loc)
+        if save_loc and not os.path.isdir(save_loc): os.makedirs(save_loc)
         imgCount += 1
         print("take photo " + str(imgCount))
         
@@ -70,17 +70,18 @@ class RealSenseCameraData:
 
           saveDir = os.path.join(save_loc, type)
           if save_loc:
-            if not os.path.isdir(saveDir) : os.mkdir(saveDir)
+            if not os.path.isdir(saveDir) : os.makedirs(saveDir)
             cv2.imwrite(os.path.join(saveDir, (str(imgCount) + '.jpg')), image)
   
-  def use_images(self, calibrator, type_entry, returnCornerdata: callable = None):
-    print(type_entry)
+  def use_images(self, type_entry, returnCornerdata: callable = None):
     image_dir = type_entry.path
     for image_entry in os.scandir(image_dir):
+      # print(image_entry)
       if image_entry.is_file():
+        print(image_entry)
         im = np.asanyarray(Image.open(image_entry.path))
-        marked_dir = image_dir + '/after_calibrate'
-        if not os.path.isdir(marked_dir): os.mkdir(marked_dir)
-        corners, corner_ids, marked_img  = calibrator.getCornersAndIds(type_entry.name, im)
-        cv2.imwrite(os.path.join(marked_dir, image_entry.name), marked_img)
-        returnCornerdata(corners, corner_ids, type_entry.name)
+        returnCornerdata(type_entry.name, im)
+        # marked_dir = image_dir + '/after_calibrate'
+        # if not os.path.isdir(marked_dir): os.mkdir(marked_dir)
+        # corners, corner_ids  = calibrator.getCornersAndIds(type_entry.name, im, save_loc, image_entry.name)
+        # returnCornerdata(corners, corner_ids, type_entry.name)
