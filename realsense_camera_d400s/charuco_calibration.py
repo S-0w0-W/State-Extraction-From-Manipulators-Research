@@ -153,26 +153,28 @@ class CharucoCalibrate:
       "F": F
     }
   
-  def getReprojectionError(self, corners, camera_matrix, distortion_coeff, image, ):
-    # retval, rvecs, tvecs = cv2.solvePnP(self.)
+  def getReprojectionError(self, corners, corner_ids, camera_matrix, distortion_coeff, image, save_loc, save_name):
+    total_error = 0
+    total_points = 0
+    all_obj_points = self.board.getChessboardCorners()
+    
+    relevent_points = np.array([all_obj_points[id] for id in corner_ids], dtype=np.float32)
+    _, rvecs, tvecs = cv2.solvePnP(relevent_points, corners, camera_matrix, distortion_coeff)
 
-    rvecs, tvecs, _objPoints = cv2.aruco.estimatePoseSingleMarkers(corners, self.MARKER_LENGTH, camera_matrix, distortion_coeff)
-    projected_points, _ = cv2.projectPoints(_objPoints, rvecs, tvecs, camera_matrix, distortion_coeff)
+    projected_points, _ = cv2.projectPoints(relevent_points, rvecs, tvecs, camera_matrix, distortion_coeff)
 
-    # Check if charuco_corners is valid before drawing
-    if projected_points is not None and all_corner_ids[i] is not None and len(projected_points) > 0 and image is not None and save_loc is not None:
+    if projected_points is not None and corner_ids is not None and len(projected_points) > 0 and image is not None:
       projected_corners_image = image.copy()
-      cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, all_corner_ids[i], (0, 0, 255))
+      cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, corner_ids, (0, 0, 255))
 
       projected_img_loc = save_loc + "/projected"
       if not os.path.isdir(projected_img_loc): os.makedirs(projected_img_loc)
-      cv2.imwrite(os.path.join(projected_img_loc, str(i) + '.jpg'), projected_corners_image)
+      cv2.imwrite(os.path.join(projected_img_loc, save_name + '.jpg'), projected_corners_image)
 
-    # Compute the per-point error (Euclidean distance)
-    error = cv2.norm(all_corners[i], projected_points, cv2.NORM_L2) / len(projected_points)
+    error = cv2.norm(corners, projected_points, cv2.NORM_L2) / len(projected_points)
     total_error += error
     total_points += 1
 
-    # Compute the final mean reprojection error
     mean_error = total_error / total_points
+    return mean_error
     

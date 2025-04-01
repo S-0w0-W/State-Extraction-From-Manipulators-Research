@@ -8,9 +8,12 @@ from PIL import Image
 DEFAULT_IMG_SAVE_LOC = os.getcwd() + "/charuco_calibration_images"
 CORNERS_KEY = 'corners'
 CORNER_IDS_KEY = 'corner_ids'
+MEAN_ERROR_KEY = 'mean_error'
+CAMERA_MATRIX_KEY = 'camera_matrix'
+DISTORTION_COEFF_KEY = 'dist_coeffs'
 MARKED_IMAGE = 'marked_img'
 CORNERS_JSON_FILENAME = "charuco_corners"
-CALIBRATION_JSON_FILENAME = "calibration_data"
+CALIBRATION_JSON_FILENAME = "calibration_data_AFTER"
 
 def check_type_corners_length(obj):
   corner_id_lengths = []
@@ -79,21 +82,36 @@ def main():
   #       imageHandler(type_entry.name, im)
 
   # ========================= reprojection error load photos ===========================
-  for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/verify'):
-    image_dir = type_entry.path
-    with open(CALIBRATION_JSON_FILENAME + ".json") as f:
-      saved_calibration_data = json.load(f)
-      print(saved_calibration_data)
+  with open(CALIBRATION_JSON_FILENAME + ".json") as f:
+    saved_calibration_data = json.load(f)
 
-      if type_entry.name in saved_calibration_data:
-        for image_entry in os.scandir(image_dir):
-          if image_entry.is_file():
-            print(image_entry)
-            im = np.asanyarray(Image.open(image_entry.path))
-            
-            corners, corner_ids, _ = calibrator.getCornersAndIds(type, im)
-            calibrator.getReprojectionError(corners, corner_ids, im)
+    for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/verify'):
+      calibration_data = saved_calibration_data[type_entry.name]
 
+      image_dir = type_entry.path
+      with open(CALIBRATION_JSON_FILENAME + ".json") as f:
+        saved_calibration_data = json.load(f)
+        print(saved_calibration_data)
+
+        if type_entry.name in saved_calibration_data:
+          for image_entry in os.scandir(image_dir):
+            if image_entry.is_file():
+              print(image_entry)
+              im = np.asanyarray(Image.open(image_entry.path))
+              
+              corners, corner_ids, marked_img_detected = calibrator.getCornersAndIds(type, im, DEFAULT_IMG_SAVE_LOC + '/' + type_entry.name, image_entry.name)
+              
+              mean_error = calibrator.getReprojectionError(
+                corners,
+                corner_ids,
+                np.array(calibration_data[CAMERA_MATRIX_KEY]),
+                np.array(calibration_data[DISTORTION_COEFF_KEY]),
+                marked_img_detected,
+                DEFAULT_IMG_SAVE_LOC + '/' + type_entry.name,
+                image_entry.name
+              )
+              
+              saved_calibration_data.setdefault(MEAN_ERROR_KEY, mean_error)
     
 
 if __name__ == "__main__":
