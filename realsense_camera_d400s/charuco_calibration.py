@@ -39,7 +39,7 @@ class CharucoCalibrate:
     board_img = cv2.aruco.CharucoBoard.generateImage(self.board, (self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
     cv2.imshow("Charuco_board", board_img)
   
-  def getCornersAndIds(self, type, image, save_loc, save_name):
+  def getCornersAndIds(self, type, image, save_loc = None, save_name = None):
     img_copy = image.copy()
 
     # Ensure image is RGB
@@ -53,7 +53,7 @@ class CharucoCalibrate:
     marker_corners, marker_ids, rejected_corners = cv2.aruco.detectMarkers(
       img_copy, self.charuco_dict, parameters=self.CHARUCO_PARAMS
     )
-    cv2.aruco.refineDetectedMarkers(
+    marker_corners, marker_ids, _, _ =  cv2.aruco.refineDetectedMarkers(
       img_copy, self.board, marker_corners, marker_ids, rejected_corners
     )
 
@@ -76,7 +76,7 @@ class CharucoCalibrate:
         cv2.imwrite(os.path.join(marked_loc, save_name + '.jpg'), img_copy)
 
       return charuco_corners, charuco_ids, img_copy
-    return [], [], []
+    return [], [], None
 
   def calibrate_list(self, images: list):
     all_corners, all_ids = []
@@ -94,10 +94,10 @@ class CharucoCalibrate:
         dist_coeffs
       )
   
-  def get_calibration(self, type, all_corners, all_corner_ids, image = None, save_loc = None):
+  def get_calibration(self, type, all_corners, all_corner_ids):
     camera_matrix = np.eye(3, dtype=np.float32)  # Identity matrix (3x3)
     dist_coeffs = np.zeros((5, 1), dtype=np.float32)  # Distortion coefficients (5x1)
-    (ret, camera_matrix, dist_coeffs, rvecs, tvecs) = cv2.aruco.calibrateCameraCharuco(
+    (ret, camera_matrix, dist_coeffs, rvecs, tvecs, stdDeviationsIntrinsics, stdDeviationsExtrinsics, _) = cv2.aruco.calibrateCameraCharucoExtended(
       all_corners,
       all_corner_ids,
       self.board,
@@ -105,53 +105,19 @@ class CharucoCalibrate:
       camera_matrix,
       dist_coeffs
     )
-    total_error = 0
-    total_points = 0
-    all_obj_points = self.board.getChessboardCorners()
-    for i in range(len(all_corners)):  # Loop through all images
-      # Project 3D object points to 2D image plane
-      relevent_points = np.array([all_obj_points[id] for id in all_corner_ids[i]], dtype=np.float32)
-      projected_points, _ = cv2.projectPoints(relevent_points, rvecs[i], tvecs[i], camera_matrix, dist_coeffs)
+    return ret, camera_matrix, dist_coeffs, rvecs, tvecs, stdDeviationsIntrinsics, stdDeviationsExtrinsics
 
-      # Check if charuco_corners is valid before drawing
-      if projected_points is not None and all_corner_ids[i] is not None and len(projected_points) > 0 and image is not None and save_loc is not None:
-        projected_corners_image = image.copy()
-        cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, all_corner_ids[i], (0, 0, 255))
+  def stereoCalibrate(self, relevant_obj_corners, corners_left, calibration_left, corners_right, calibration_right):
+    rot_matrix = np.zeros((3, 3), dtype=np.float32)
+    trans_matrix = np.zeros((1, 3), dtype=np.float32)
 
-        projected_img_loc = save_loc + "/projected"
-        if not os.path.isdir(projected_img_loc): os.makedirs(projected_img_loc)
-        cv2.imwrite(os.path.join(projected_img_loc, str(i) + '.jpg'), projected_corners_image)
-
-      # Compute the per-point error (Euclidean distance)
-      error = cv2.norm(all_corners[i], projected_points, cv2.NORM_L2) / len(projected_points)
-      total_error += error
-      total_points += 1
-
-    # Compute the final mean reprojection error
-    mean_error = total_error / total_points
-
-    return ret, camera_matrix, dist_coeffs, rvecs, tvecs, mean_error
-
-  def stereoCalibrate(self, corners_left, calibration_left, corners_right, calibration_right):
-    # print(len(self.board.getChessboardCorners()), len(corners_left), len(corners_right))
-    # print(calibration_left, calibration_right)
-    retval, K1, D1, K2, D2, R, T, E, F = cv2.stereoCalibrate(
-      self.board.getChessboardCorners(), corners_left, corners_right,
-      calibration_left['camera_matrix'], calibration_left['dist_coeffs'], calibration_right['camera_matrix'], calibration_right['dist_coeffs'], self.imageShape[type][:2],
-      criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5),
-      flags=cv2.CALIB_FIX_INTRINSIC
+    cv2.stereoCalibrate(
+      relevant_obj_corners, corners_left, corners_right,
+      calibration_left['camera_matrix'], calibration_left['dist_coeffs'], calibration_right['camera_matrix'], calibration_right['dist_coeffs'], self.imageShape["depth_left"][:2],
+      rot_matrix, trans_matrix
     )
-    return {
-      "retval": retval,
-      "K1": K1,
-      "D1": D1,
-      "K2": K2,
-      "D2": D2,
-      "R": R,
-      "T": T,
-      "E": E,
-      "F": F
-    }
+
+    return rot_matrix, trans_matrix
   
   def getReprojectionError(self, corners, corner_ids, camera_matrix, distortion_coeff, image, save_loc, save_name):
     total_error = 0
@@ -167,9 +133,8 @@ class CharucoCalibrate:
       projected_corners_image = image.copy()
       cv2.aruco.drawDetectedCornersCharuco(projected_corners_image, projected_points, corner_ids, (0, 0, 255))
 
-      projected_img_loc = save_loc + "/projected"
-      if not os.path.isdir(projected_img_loc): os.makedirs(projected_img_loc)
-      cv2.imwrite(os.path.join(projected_img_loc, save_name + '.jpg'), projected_corners_image)
+      if not os.path.isdir(save_loc): os.makedirs(save_loc)
+      cv2.imwrite(os.path.join(save_loc, save_name + '.jpg'), projected_corners_image)
 
     error = cv2.norm(corners, projected_points, cv2.NORM_L2) / len(projected_points)
     total_error += error
