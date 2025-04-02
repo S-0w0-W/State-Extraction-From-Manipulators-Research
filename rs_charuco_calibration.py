@@ -11,9 +11,9 @@ CORNER_IDS_KEY = 'corner_ids'
 MEAN_ERROR_KEY = 'mean_error'
 CAMERA_MATRIX_KEY = 'camera_matrix'
 DISTORTION_COEFF_KEY = 'dist_coeffs'
-MARKED_IMAGE = 'marked_img'
 CORNERS_JSON_FILENAME = "charuco_corners"
-CALIBRATION_JSON_FILENAME = "calibration_data_AFTER"
+CALIBRATION_JSON_FILENAME = "calibration_data_after"
+CALIBRATION_JSON_FILENAME_FACTORY = "calibration_data_factory"
 
 def check_type_corners_length(obj):
   corner_id_lengths = []
@@ -37,28 +37,27 @@ def main():
     if type in all_corners_dict:
       print(len(all_corners_dict[type][CORNER_IDS_KEY]))
     image_name = str(len(all_corners_dict[type][CORNER_IDS_KEY])) if type in all_corners_dict else '0'
-    print(type)
-    print(image_name)
-    corners, corner_ids, marked_img = calibrator.getCornersAndIds(type, image, DEFAULT_IMG_SAVE_LOC + '/' + type, image_name)
+    corners, corner_ids = calibrator.getCornersAndIds(type, image, DEFAULT_IMG_SAVE_LOC + '/calibrate' + '/' + type, image_name)
 
     type_data = all_corners_dict.setdefault(type, {})
     type_data.setdefault(CORNERS_KEY, []).append(corners)
     type_data.setdefault(CORNER_IDS_KEY, []).append(corner_ids)
-    type_data.setdefault(MARKED_IMAGE, []).append(marked_img)
 
     all_collected, collected_length = check_type_corners_length(all_corners_dict)
     check_type_corners_length(all_corners_dict)
-    if all_collected and collected_length >= 20:
-      with open(CORNERS_JSON_FILENAME + ".json", "w") as file:
-        json.dump(all_corners_dict, file, default=json_serialize)
+    if all_collected and collected_length >= 25:
+      print("Done")
+      # for check in all_collected:
+      #   print(len())
+      # with open(CORNERS_JSON_FILENAME + ".json", "w") as file:
+      #   json.dump(all_corners_dict, file, default=json_serialize)
 
       calibration_res = {}
       for type, data in all_corners_dict.items():
-        ret, camera_matrix, dist_coeffs, rvecs, tvecs, mean_error = calibrator.get_calibration(type, data[CORNERS_KEY], data[CORNER_IDS_KEY], data[MARKED_IMAGE], DEFAULT_IMG_SAVE_LOC)
+        ret, camera_matrix, dist_coeffs, rvecs, tvecs = calibrator.get_calibration(type, data[CORNERS_KEY], data[CORNER_IDS_KEY])
         calibration_res.setdefault(type, {
           # "ret": ret,
           "camera_matrix": camera_matrix,
-          "mean_error": mean_error,
           "dist_coeffs": dist_coeffs,
           # "rvecs": rvecs,
           # "tvecs": tvecs,
@@ -68,17 +67,14 @@ def main():
         json.dump(calibration_res, file, default=json_serialize)
     
   # ========================= calibrate take photos ===========================
-  # realsenseCamera.take_photos(imageHandler, DEFAULT_IMG_SAVE_LOC+'/verify')
+  # realsenseCamera.take_photos(imageHandler, DEFAULT_IMG_SAVE_LOC+'/calibrate')
 
   # ========================= calibrate load photos ===========================
   # for type_entry in os.scandir("/home/anyone/Documents/masters_1/test"):
   #   image_dir = type_entry.path
   #   for image_entry in os.scandir(image_dir):
-  #     # print(image_entry)
   #     if image_entry.is_file():
-  #       print(image_entry)
   #       im = np.asanyarray(Image.open(image_entry.path))
-
   #       imageHandler(type_entry.name, im)
 
   # ========================= reprojection error load photos ===========================
@@ -87,31 +83,34 @@ def main():
 
     for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/verify'):
       calibration_data = saved_calibration_data[type_entry.name]
+      print(calibration_data[CAMERA_MATRIX_KEY])
 
       image_dir = type_entry.path
-      with open(CALIBRATION_JSON_FILENAME + ".json") as f:
-        saved_calibration_data = json.load(f)
-        print(saved_calibration_data)
+      mean_error_list = []
+      if type_entry.name in saved_calibration_data:
+        for image_entry in os.scandir(image_dir):
+          if image_entry.is_file():
+            # print(image_entry)
+            im = np.asanyarray(Image.open(image_entry.path))
+            
+            corners, corner_ids, marked_img_detected = calibrator.getCornersAndIds(type_entry.name, im)
+            # print(calibration_data[CAMERA_MATRIX_KEY])
+            mean_error = calibrator.getReprojectionError(
+              corners,
+              corner_ids,
+              np.array(calibration_data[CAMERA_MATRIX_KEY]),
+              np.array(calibration_data[DISTORTION_COEFF_KEY]),
+              marked_img_detected,
+              DEFAULT_IMG_SAVE_LOC + '/projecting_error' + '/' + type_entry.name,
+              image_entry.name
+            )
+            mean_error_list.append(mean_error)
 
-        if type_entry.name in saved_calibration_data:
-          for image_entry in os.scandir(image_dir):
-            if image_entry.is_file():
-              print(image_entry)
-              im = np.asanyarray(Image.open(image_entry.path))
-              
-              corners, corner_ids, marked_img_detected = calibrator.getCornersAndIds(type, im, DEFAULT_IMG_SAVE_LOC + '/' + type_entry.name, image_entry.name)
-              
-              mean_error = calibrator.getReprojectionError(
-                corners,
-                corner_ids,
-                np.array(calibration_data[CAMERA_MATRIX_KEY]),
-                np.array(calibration_data[DISTORTION_COEFF_KEY]),
-                marked_img_detected,
-                DEFAULT_IMG_SAVE_LOC + '/' + type_entry.name,
-                image_entry.name
-              )
-              
-              saved_calibration_data.setdefault(MEAN_ERROR_KEY, mean_error)
+      print(np.mean(mean_error_list))
+      calibration_data[MEAN_ERROR_KEY] = np.mean(mean_error_list)
+    saved_calibration_data[type_entry.name] = calibration_data
+    with open(CALIBRATION_JSON_FILENAME + ".json", "w") as file:
+      json.dump(saved_calibration_data, file, default=json_serialize)
     
 
 if __name__ == "__main__":
