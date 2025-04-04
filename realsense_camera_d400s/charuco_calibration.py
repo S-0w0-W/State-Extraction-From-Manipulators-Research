@@ -111,7 +111,7 @@ class CharucoCalibrate:
     rot_matrix = np.zeros((3, 3), dtype=np.float32)
     trans_matrix = np.zeros((1, 3), dtype=np.float32)
 
-    cv2.stereoCalibrate(
+    _, _, _, _, _, rot_matrix, trans_matrix, _, _ = cv2.stereoCalibrate(
       relevant_obj_corners, corners_left, corners_right,
       calibration_left['camera_matrix'], calibration_left['dist_coeffs'], calibration_right['camera_matrix'], calibration_right['dist_coeffs'], self.imageShape["depth_left"][:2],
       rot_matrix, trans_matrix

@@ -11,8 +11,10 @@ CORNER_IDS_KEY = 'corner_ids'
 MEAN_ERROR_KEY = 'mean_error'
 CAMERA_MATRIX_KEY = 'camera_matrix'
 DISTORTION_COEFF_KEY = 'dist_coeffs'
-ROTATION_MATRIX_KEY = 'rot_matrix'
-TRANSLATION_MATRIX_KEY = 'trans_matrix'
+ROTATION_MATRIX_STEREO_KEY = 'rot_matrix_stereo'
+TRANSLATION_MATRIX_STEREO_KEY = 'trans_matrix_stereo'
+ROTATION_MATRIX_COLOR_KEY = 'rot_matrix_color'
+TRANSLATION_MATRIX_COLOR_KEY = 'trans_matrix_color'
 CORNERS_JSON_FILENAME = "charuco_corners"
 CALIBRATION_JSON_FILENAME = "calibration_data_after"
 CALIBRATION_JSON_FILENAME_FACTORY = "calibration_data_factory"
@@ -61,33 +63,56 @@ def main():
           # "ret": ret,
           "camera_matrix": camera_matrix,
           "dist_coeffs": dist_coeffs,
-          "rvecs": rvecs,
-          "tvecs": tvecs,
+          # "rvecs": rvecs,
+          # "tvecs": tvecs,
           # "stdDeviationsIntrinsics": stdDeviationsIntrinsics,
           # "stdDeviationsExtrinsics": stdDeviationsExtrinsics
         })
       corner_data_left = all_corners_dict["depth_left"]
       corner_data_right = all_corners_dict["depth_right"]
-      # relevant_corners_ids = np.intersect1d(corner_data_left[CORNER_IDS_KEY], corner_data_right[CORNER_IDS_KEY])
+      corner_data_color = all_corners_dict["color"]
 
       all_object_points = calibrator.board.getChessboardCorners()
       relevant_obj_points = []
       relevant_corners_left = []
       relevant_corners_right = []
+      relevant_corners_color = []
 
       if len(corner_data_left[CORNER_IDS_KEY]) == len(corner_data_right[CORNER_IDS_KEY]):
         for i in range(len(corner_data_left[CORNER_IDS_KEY])):
-          relevant_corners_ids = np.intersect1d(corner_data_left[CORNER_IDS_KEY][i], corner_data_right[CORNER_IDS_KEY][i])
+          curr_corner_ids_left = corner_data_left[CORNER_IDS_KEY][i]
+          curr_corner_ids_right = corner_data_right[CORNER_IDS_KEY][i]
+
+          relevant_corners_ids = np.intersect1d(curr_corner_ids_left, curr_corner_ids_right)
+          relevant_corner_indexs_left = [idx for idx, id in enumerate(curr_corner_ids_left) if id in relevant_corners_ids]
+          relevant_corner_indexs_right = [idx for idx, id in enumerate(curr_corner_ids_right) if id in relevant_corners_ids]
 
           relevant_obj_points.append(np.array([all_object_points[id] for id in relevant_corners_ids], dtype=np.float32))
-          relevant_corners_left.append([corner_data_left[CORNERS_KEY][id] for id in relevant_corners_ids])
-          relevant_corners_right.append([corner_data_right[CORNERS_KEY][id] for id in relevant_corners_ids])
+          relevant_corners_left.append(np.array([corner_data_left[CORNERS_KEY][i][id] for id in relevant_corner_indexs_left], dtype=np.float32))
+          relevant_corners_right.append(np.array([corner_data_right[CORNERS_KEY][i][id] for id in relevant_corner_indexs_right], dtype=np.float32))
       
       rot_matrix, trans_matrix = calibrator.stereoCalibrate(relevant_obj_points, relevant_corners_left, calibration_res["depth_left"], relevant_corners_right, calibration_res["depth_right"])
-      print(rot_matrix)
-      print(trans_matrix)
+      calibration_res.setdefault(ROTATION_MATRIX_STEREO_KEY, rot_matrix)
+      calibration_res.setdefault(TRANSLATION_MATRIX_STEREO_KEY, trans_matrix)
 
-      calibration_res.setdefault(type, )
+      relevant_obj_points = []
+      relevant_corners_left = []
+      if len(corner_data_left[CORNER_IDS_KEY]) == len(corner_data_color[CORNER_IDS_KEY]):
+        for i in range(len(corner_data_left[CORNER_IDS_KEY])):
+          curr_corner_ids_left = corner_data_left[CORNER_IDS_KEY][i]
+          curr_corner_ids_color = corner_data_color[CORNER_IDS_KEY][i]
+
+          relevant_corners_ids = np.intersect1d(curr_corner_ids_left, curr_corner_ids_color)
+          relevant_corner_indexs_left = [idx for idx, id in enumerate(curr_corner_ids_left) if id in relevant_corners_ids]
+          relevant_corner_indexs_color = [idx for idx, id in enumerate(curr_corner_ids_color) if id in relevant_corners_ids]
+
+          relevant_obj_points.append(np.array([all_object_points[id] for id in relevant_corners_ids], dtype=np.float32))
+          relevant_corners_left.append(np.array([corner_data_left[CORNERS_KEY][i][id] for id in relevant_corner_indexs_left], dtype=np.float32))
+          relevant_corners_color.append(np.array([corner_data_color[CORNERS_KEY][i][id] for id in relevant_corner_indexs_color], dtype=np.float32))
+      
+      rot_matrix, trans_matrix = calibrator.stereoCalibrate(relevant_obj_points, relevant_corners_left, calibration_res["depth_left"], relevant_corners_color, calibration_res["depth_right"])
+      calibration_res.setdefault(ROTATION_MATRIX_COLOR_KEY, rot_matrix)
+      calibration_res.setdefault(TRANSLATION_MATRIX_COLOR_KEY, trans_matrix)
 
       with open(CALIBRATION_JSON_FILENAME + ".json", "w") as file:
         json.dump(calibration_res, file, default=json_serialize)
@@ -95,47 +120,47 @@ def main():
   # realsenseCamera.take_photos(imageHandler, DEFAULT_IMG_SAVE_LOC+'/calibrate')
 
   # ========================= calibrate load photos ===========================
-  for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/calibrate'):
-    image_dir = type_entry.path
-    for image_entry in os.scandir(image_dir):
-      if image_entry.is_file():
-        im = np.asanyarray(Image.open(image_entry.path))
-        imageHandler(type_entry.name, im)
+  # for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/calibrate'):
+  #   image_dir = type_entry.path
+  #   for image_entry in os.scandir(image_dir):
+  #     if image_entry.is_file():
+  #       im = np.asanyarray(Image.open(image_entry.path))
+  #       imageHandler(type_entry.name, im)
 
   # ========================= reprojection error load photos ===========================
-  # with open(CALIBRATION_JSON_FILENAME + ".json") as f:
-  #   saved_calibration_data = json.load(f)
+  with open(CALIBRATION_JSON_FILENAME_FACTORY + ".json") as f:
+    saved_calibration_data = json.load(f)
 
-  #   for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/verify'):
-  #     calibration_data = saved_calibration_data[type_entry.name]
-  #     print(calibration_data[CAMERA_MATRIX_KEY])
+    for type_entry in os.scandir(DEFAULT_IMG_SAVE_LOC + '/verify'):
+      calibration_data = saved_calibration_data[type_entry.name]
+      print(calibration_data[CAMERA_MATRIX_KEY])
 
-  #     image_dir = type_entry.path
-  #     mean_error_list = []
-  #     if type_entry.name in saved_calibration_data:
-  #       for image_entry in os.scandir(image_dir):
-  #         if image_entry.is_file():
-  #           # print(image_entry)
-  #           im = np.asanyarray(Image.open(image_entry.path))
+      image_dir = type_entry.path
+      mean_error_list = []
+      if type_entry.name in saved_calibration_data:
+        for image_entry in os.scandir(image_dir):
+          if image_entry.is_file():
+            # print(image_entry)
+            im = np.asanyarray(Image.open(image_entry.path))
             
-  #           corners, corner_ids, marked_img_detected = calibrator.getCornersAndIds(type_entry.name, im)
-  #           # print(calibration_data[CAMERA_MATRIX_KEY])
-  #           mean_error = calibrator.getReprojectionError(
-  #             corners,
-  #             corner_ids,
-  #             np.array(calibration_data[CAMERA_MATRIX_KEY]),
-  #             np.array(calibration_data[DISTORTION_COEFF_KEY]),
-  #             marked_img_detected,
-  #             DEFAULT_IMG_SAVE_LOC + '/projecting_error' + '/' + type_entry.name,
-  #             image_entry.name
-  #           )
-  #           mean_error_list.append(mean_error)
+            corners, corner_ids, marked_img_detected = calibrator.getCornersAndIds(type_entry.name, im)
+            # print(calibration_data[CAMERA_MATRIX_KEY])
+            mean_error = calibrator.getReprojectionError(
+              corners,
+              corner_ids,
+              np.array(calibration_data[CAMERA_MATRIX_KEY]),
+              np.array(calibration_data[DISTORTION_COEFF_KEY]),
+              marked_img_detected,
+              DEFAULT_IMG_SAVE_LOC + '/projecting_error' + '/' + type_entry.name,
+              image_entry.name
+            )
+            mean_error_list.append(mean_error)
 
-  #     print(np.mean(mean_error_list))
-  #     calibration_data[MEAN_ERROR_KEY] = np.mean(mean_error_list)
-  #   saved_calibration_data[type_entry.name] = calibration_data
-  #   with open(CALIBRATION_JSON_FILENAME + ".json", "w") as file:
-  #     json.dump(saved_calibration_data, file, default=json_serialize)
+      print(np.mean(mean_error_list))
+      calibration_data[MEAN_ERROR_KEY] = np.mean(mean_error_list)
+    saved_calibration_data[type_entry.name] = calibration_data
+    with open(CALIBRATION_JSON_FILENAME_FACTORY + ".json", "w") as file:
+      json.dump(saved_calibration_data, file, default=json_serialize)
     
 
 if __name__ == "__main__":
