@@ -2,41 +2,51 @@ import numpy as np
 import cv2
 import pyrealsense2 as rs
 import os
-from .charuco_calibration import CharucoCalibrate as CC
+from PIL import Image
 
 class RealSenseCameraData:
   def __init__(self):
     self.pipeline = rs.pipeline()
     self.config = rs.config()
-    self.config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-    self.config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-    self.config.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
-    self.config.enable_stream(rs.stream.infrared, 2, 640, 480, rs.format.y8, 30)
+    self.config.enable_stream(rs.stream.color, 1920, 1080, rs.format.bgr8, 15)
+    self.config.enable_stream(rs.stream.infrared, 1, 1920, 1080, rs.format.y8, 15)
+    self.config.enable_stream(rs.stream.infrared, 2, 1920, 1080, rs.format.y8, 15)
 
-  def take_photos(self, image_save_path: str, returnCornerdata: callable = None, ):
-    self.pipeline.start(self.config)
+  def take_photos(self, handleImage: callable, save_loc: str = None):
+    pipeline_profile = self.pipeline.start(self.config)
+    
+    device = pipeline_profile.get_device()
+    depth_sensor = device.query_sensors()[0]
+    set_emitter = 0
+    depth_sensor.set_option(rs.option.emitter_enabled, set_emitter)
 
     imgCount = 0
     while True:
       frames = self.pipeline.wait_for_frames()
-      depth_frame = frames.get_depth_frame()
+      # depth_frame = frames.get_depth_frame()
       color_frame = frames.get_color_frame()
       left_depth = frames.get_infrared_frame(1)  # Left IR image
       right_depth = frames.get_infrared_frame(2)  # Right IR image
       
-      if not depth_frame or not color_frame or not left_depth or not right_depth:
+      if not color_frame or not left_depth or not right_depth:
         continue
       
-      depth_image = np.asanyarray(depth_frame.get_data())
+      # depth_image = np.asanyarray(depth_frame.get_data())
       color_image = np.asanyarray(color_frame.get_data())
       depth_left_image = np.asanyarray(left_depth.get_data())
       depth_right_image = np.asanyarray(right_depth.get_data())
 
-      depth_colormap = cv2.applyColorMap(cv2.convertScaleAbs(depth_image, alpha=0.03), cv2.COLORMAP_JET)
+      # depth_colormap = cv2.applyColorMap(cv2.convertScaleAbs(depth_image, alpha=0.03), cv2.COLORMAP_JET)
+      depth_left_image_rgb = cv2.cvtColor(depth_left_image, cv2.COLOR_GRAY2RGB)
+      depth_right_image_rgb = cv2.cvtColor(depth_right_image, cv2.COLOR_GRAY2RGB)
+      depth_images = np.hstack((depth_left_image_rgb, depth_right_image_rgb))
 
-      images = np.hstack((color_image, depth_colormap))
-      
-      cv2.imshow('RealSense Stream', images)
+
+      depthWidth = 400
+      depth_images = cv2.resize(depth_images, (depthWidth*2, 400))
+      display_color_image = cv2.resize(color_image, (depthWidth*2, 400))
+      preview_frame = np.vstack((display_color_image, depth_images))
+      cv2.imshow('RealSense Stream', preview_frame)
       
       if cv2.waitKey(1) & 0xFF == ord('q'):
         self.pipeline.stop()
@@ -44,9 +54,9 @@ class RealSenseCameraData:
         break
 
       if cv2.waitKey(33) == ord(' '):
-        print("take photo")
-        if not os.path.isdir(image_save_path): os.mkdir(image_save_path)
+        if save_loc and not os.path.isdir(save_loc): os.makedirs(save_loc)
         imgCount += 1
+        print("take photo " + str(imgCount))
         
         streamTypes = {
           "color": color_image,
@@ -56,15 +66,22 @@ class RealSenseCameraData:
         }
 
         for type, image in streamTypes.items():
-          saveDir = os.path.join(image_save_path, type)
-          if not os.path.isdir(saveDir): os.mkdir(saveDir)
-          cv2.imwrite(os.path.join(saveDir, (str(imgCount) + '.jpg')), image)
+          handleImage(type, image)
 
-          calibrator = CC()
-          if returnCornerdata:
-            corners, corner_ids, marked_img = calibrator.getCornersAndIds(image)
-            marked_dir = saveDir + '/marked'
-            if not os.path.isdir(marked_dir): os.mkdir(marked_dir)
-            cv2.imwrite(os.path.join((saveDir + '/marked'), (str(imgCount) + '.jpg')), marked_img)
-            returnCornerdata(corners, corner_ids, type)
- 
+          saveDir = os.path.join(save_loc, type)
+          if save_loc:
+            if not os.path.isdir(saveDir) : os.makedirs(saveDir)
+            cv2.imwrite(os.path.join(saveDir, (str(imgCount) + '.jpg')), image)
+  
+  def use_images(self, type_entry, returnCornerdata: callable = None):
+    image_dir = type_entry.path
+    for image_entry in os.scandir(image_dir):
+      # print(image_entry)
+      if image_entry.is_file():
+        print(image_entry)
+        im = np.asanyarray(Image.open(image_entry.path))
+        returnCornerdata(type_entry.name, im)
+        # marked_dir = image_dir + '/after_calibrate'
+        # if not os.path.isdir(marked_dir): os.mkdir(marked_dir)
+        # corners, corner_ids  = calibrator.getCornersAndIds(type_entry.name, im, save_loc, image_entry.name)
+        # returnCornerdata(corners, corner_ids, type_entry.name)

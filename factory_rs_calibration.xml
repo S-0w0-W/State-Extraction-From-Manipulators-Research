@@ -1,0 +1,91 @@
+<?xml version="1.0"?>
+<Config>
+    <param name = "ResolutionLeftRight">
+        <value>1920</value>
+        <value>1080</value>
+    </param>
+    <param name = "FocalLengthLeft">
+        <value>1353.8</value>
+        <value>1364.18</value>
+    </param>
+    <param name = "PrincipalPointLeft">
+        <value>934.47</value>
+        <value>532.66</value>
+    </param>
+    <param name = "DistortionLeft">
+        <value>0.149899</value>
+        <value>-0.368175</value>
+        <value>-0.000184022</value>
+        <value>0.000840554</value>
+        <value>0.245294</value>
+    </param>
+    <param name = "FocalLengthRight">
+        <value>1333.67</value>
+        <value>1344.29</value>
+    </param>
+    <param name = "PrincipalPointRight">
+        <value>937.43</value>
+        <value>531.95</value>
+    </param>
+    <param name = "DistortionRight">
+        <value>0.032162</value>
+        <value>0.585863</value>
+        <value>0.002399</value>
+        <value>-0.002558</value>
+        <value>-1.50315</value>
+    </param>
+    <param name = "RotationLeftRight">
+        <value>0.999988</value>
+        <value>0.00111765</value>
+        <value>-0.00474849</value>
+        <value>-0.00114763</value>
+        <value>0.999979</value>
+        <value>-0.00631552</value>
+        <value>0.00474133</value>
+        <value>0.0063209</value>
+        <value>0.999969</value>
+    </param>
+    <param name = "TranslationLeftRight">
+        <value>-55.0557</value>
+        <value>0.0545217</value>
+        <value>-0.122066</value>
+    </param>
+    <param name = "HasRGB">
+        <value>1</value>
+    </param>
+    <param name = "ResolutionRGB">
+        <value>1920</value>
+        <value>1080</value>
+    </param>
+    <param name = "FocalLengthRGB">
+        <value>1378.88</value>
+        <value>1379.34</value>
+    </param>
+    <param name = "PrincipalPointRGB">
+        <value>971.97</value>
+        <value>527.56</value>
+    </param>
+    <param name = "DistortionRGB">
+        <value>0.104242</value>
+        <value>-0.202107</value>
+        <value>-0.000425</value>
+        <value>-0.00117</value>
+        <value>-0.06571</value>
+    </param>
+    <param name = "RotationLeftRGB">
+        <value>0.999959</value>
+        <value>0.00180478</value>
+        <value>0.0089187</value>
+        <value>-0.00178777</value>
+        <value>0.999997</value>
+        <value>-0.00191547</value>
+        <value>-0.00892212</value>
+        <value>0.00189945</value>
+        <value>0.999958</value>
+    </param>
+    <param name = "TranslationLeftRGB">
+        <value>15.171</value>
+        <value>-0.248277</value>
+        <value>-0.315249</value>
+    </param>
+</Config>
