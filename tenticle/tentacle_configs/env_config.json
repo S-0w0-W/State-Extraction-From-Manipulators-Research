@@ -1,0 +1,19 @@
+{
+    "domain": "single_tentacle",
+    "task": "rotation",
+    
+    "camera_id": 12,
+    "blindable": false,
+    "observation_type": 1,
+    
+    "goal_selection_method": 0,
+    "cube_ids": [1,2,3,4,5,6],
+    
+    "marker_size": 40,
+    "noise_tolerance": 15,
+    
+    "is_inverted": false,
+    "camera_matrix": "/home/anyone/Documents/masters/configs/camera_matrix.txt",
+    "camera_distortion": "/home/anyone/Documents/masters/configs/camera_distortion.txt"
+    
+}
