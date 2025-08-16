@@ -1,0 +1,11 @@
+{
+  "name": "multifinger-whole",
+  "config": "/home/anyone/Documents/masters/object_detection/configs/rgb.yaml",
+  "datasets": [
+    {
+      "name": "finger_whole_both",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/multi-finger-seg_both_ends/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/multi-finger-seg_both_ends/train"
+    }
+  ]
+}

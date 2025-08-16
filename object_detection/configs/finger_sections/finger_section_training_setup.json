@@ -1,0 +1,21 @@
+{
+  "name": "multifinger-section",
+  "config": "/home/anyone/Documents/masters/object_detection/configs/rgb.yaml",
+  "datasets": [
+    {
+      "name": "finger_section_front_left",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/greenscreen/1047181_greenscreen_front_left/annotations/instances.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/green_screen_front_left/rgb"
+    },
+    {
+      "name": "finger_section_top_left",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/greenscreen/1047866_greenscreen_top_left/annotations/instances.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/green_screen_top_left/rgb"
+    },
+    {
+      "name": "finger_section_side",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/greenscreen/1047735_greenscreen_side/annotations/instances.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/greenscreen_side"
+    }
+  ]
+}

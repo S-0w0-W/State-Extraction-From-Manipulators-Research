@@ -1,0 +1,5 @@
+MODEL:
+  WEIGHTS: "/home/anyone/Documents/masters/object_detection/outputs/greenscreen/model_final.pth"
+  ROI_HEADS:
+    NUM_CLASSES: 3
+    SCORE_THRESH_TEST: 0.8
