@@ -1,0 +1,604 @@
+import torch, detectron2, numpy as np, os, json, cv2, random, sys
+import open3d as o3d
+from cares_lib.vision.STagDetector import STagDetector
+
+import utils.pixel_to_world as p2w
+import utils.helper as helpers
+import utils.alignment as alignment
+import copy
+
+from detectron2 import model_zoo
+from detectron2.utils.visualizer import Visualizer, ColorMode
+from detectron2.engine import DefaultPredictor, DefaultTrainer, DefaultTrainer
+from detectron2.config import get_cfg
+from detectron2.data import MetadataCatalog, DatasetCatalog, detection_utils, build_detection_train_loader
+from detectron2.modeling import build_model
+from detectron2.checkpoint import DetectionCheckpointer
+
+sys.path.insert(0, '/home/anyone/Documents/masters')
+from cares_lib.vision.STagDetector import STagDetector
+from realsense_camera_d400s.charuco_calibration import CharucoCalibrate as cc
+from realsense_camera_d400s.camera_data import RealSenseCameraData as RS
+
+
+TRAINING_JSON_PATH = "/home/anyone/Documents/masters/object_detection/images/training/Gripper_has_depth(1)/1040971_front_top_left/annotations/instances.json"
+TRAINING_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/training/front_top_left/rgb"
+RGBD_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgbd.yaml"
+RGB_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgb.yaml"
+RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgb_val.yaml"
+
+class RGBDPredictor:
+  def __init__(self, cfg):
+    self.cfg = cfg.clone()
+    self.model = build_model(cfg)
+    self.model.eval()
+    DetectionCheckpointer(self.model).load(cfg.MODEL.WEIGHTS)
+
+  def __call__(self, img):
+    # Load RGBD .npy image (H, W, 4)
+    assert img.dtype == np.float32
+    H, W, _ = img.shape
+
+    # Normalize
+    image = (img - np.array(self.cfg.MODEL.PIXEL_MEAN, dtype=np.float32)) / np.array(self.cfg.MODEL.PIXEL_STD, dtype=np.float32)
+    image = torch.tensor(image.transpose(2, 0, 1))  # (C, H, W)
+
+    # Build inputs
+    inputs = [{"image": image, "height": H, "width": W}]
+    with torch.no_grad():
+      outputs = self.model(inputs)
+    return outputs
+
+realsense_camera = RS()
+# realsense_camera.set_config_for_color_depth()
+realsense_camera.start_all_pipelines()
+
+cfg = get_cfg()
+cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+
+is_depth = len(cfg.MODEL.PIXEL_MEAN) == 4
+
+
+custom_metadata = MetadataCatalog.get("multi_finger")
+custom_metadata.thing_classes = ["Blue", "Grey", "Red", "Yellow"]  # Set your class names here
+# custom_metadata.thing_classes = ["top", "mid", "bottom"]  # Set your class names here
+# custom_metadata.thing_colors = [(7, 129, 156), (155, 164, 166), (217, 63, 39), (235, 228, 69)]  # Set your class names here
+
+# TEST_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/val/test/rgb"
+# NUM_VIS = 10
+
+# dir_obj = os.listdir(TEST_IMAGES_PATH)
+# for img_name in random.sample(dir_obj, NUM_VIS):
+  # img_path = os.path.join(TEST_IMAGES_PATH, img_name)
+  # img = None
+  # if not os.path.isfile(img_path):
+  #   continue
+  # try:
+  #   img = np.load(img_path).astype("float32")
+  # except:
+  #   img = cv2.imread(img_path)
+  
+  # print(is_depth)
+  # predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+  # outputs = predictor(img)
+  # v = Visualizer(img[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW)
+  # out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
+  # cv2.imshow("results", out.get_image()[:, :, ::-1])
+  # cv2.waitKey(0)
+
+
+options = [
+  "Run on saved images",
+  "Run with realsense camera",
+  "Run using charuco plotting",
+  "Plot entire image",
+  "plot charuco section all",
+  "open3d model import"
+]
+display_message = "Select process to run:\n"
+for index, option in enumerate(options):
+  display_message += f"[{index+1}] " + option + '\n'
+print(display_message)
+num = 1
+try:
+  num = int(input(f"Enter option (1-{len(options)}): "))
+  if not (num > 0 and num <= len(options)):
+    print('error: only listed values will be accepted')
+except ValueError:
+  print('invalid input')
+
+match num:
+  case 1:
+    TEST_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/val/test/rgb"
+    NUM_VIS = 10
+
+    dir_obj = os.listdir(TEST_IMAGES_PATH)
+    for img_name in random.sample(dir_obj, NUM_VIS):
+      img_path = os.path.join(TEST_IMAGES_PATH, img_name)
+      img = None
+      if not os.path.isfile(img_path):
+        continue
+      try:
+        img = np.load(img_path).astype("float32")
+      except:
+        img = cv2.imread(img_path)
+      
+      print(is_depth)
+      predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+      outputs = predictor(img)
+      v = Visualizer(img[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW)
+      out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
+      cv2.imshow("results", out.get_image()[:, :, ::-1])
+      cv2.waitKey(0)
+  case 2:
+    while True:
+      if cv2.waitKey(1) & 0xFF == ord('q'):
+        realsense_camera.stop_all_pipelines()
+        cv2.destroyAllWindows()
+        break
+      
+      # color_image, depth_image = realsense_camera.get_frame()
+
+      all_frames = realsense_camera.get_frames()
+      for serial, frame in all_frames.items():
+        color_image = frame["color_image"]
+        depth_image = frame["depth_image"]
+
+        predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+        outputs = predictor(color_image)
+        v = Visualizer(color_image[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW, metadata=custom_metadata)
+        out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
+        cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
+  case 3:
+    # saved_calibration_data = None
+    # with open("/home/anyone/Documents/masters/calibration_data_factory.json") as f:
+    #   saved_calibration_data = json.load(f)
+    # camera_matrix = np.array(saved_calibration_data['color']["camera_matrix"])
+    # distortion_coeff = np.array(saved_calibration_data['color']["dist_coeffs"])
+
+    # CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20)
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    # stag vars
+    stageDetector = STagDetector(40, 11)
+    fontFace = cv2.FONT_HERSHEY_SIMPLEX
+    fontScale = 0.3
+    thickness = 1
+    lineType = cv2.LINE_AA
+    detected_color = (0, 0, 225)
+
+    # calc rvec tvec for devices
+    device_transforms = {}
+    frames = realsense_camera.get_frames()
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+      depth_image = frame_obj["depth_image"]
+
+
+      marker_corners, marker_ids, charuco_corners, charuco_corner_ids,  marked_img = CC.getCornersAndIds(color_image)
+
+      camera_matrix = realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY]
+      distortion_coeff = realsense_camera.devices[serial][realsense_camera.DISTORTION_COEFFS_KEY]
+      rvec = np.empty(1)
+      tvec = np.empty(1)
+      _, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(charuco_corners, charuco_corner_ids, CC.BOARD, camera_matrix, distortion_coeff, rvec, tvec)
+      cv2.drawFrameAxes(marked_img, camera_matrix, distortion_coeff, rvec, tvec, 20)
+
+      device_info = {}
+      device_info['rvec'] = rvec
+      device_info['tvec'] = tvec
+      device_info['camera_matrix'] = camera_matrix
+      device_info['dist_coeffs'] = distortion_coeff
+      device_transforms[serial] = device_info
+
+    view_count = 0
+    NUM_VIEWS = 1
+    filtered_xyzrgb = []
+    while view_count < NUM_VIEWS:
+      device_masks = {}
+      predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+      for serial, device in realsense_camera.devices.items():
+        masks_data = {}
+        detected_masks = []
+        depth_image = np.empty(1)
+        outputs = None
+        while (len(detected_masks) < 2):
+          print((len(detected_masks)))
+          all_frames = realsense_camera.get_frames()
+          color_image = all_frames[serial]["color_image"]
+          depth_image = all_frames[serial]["depth_image"]
+
+          outputs = predictor(color_image)
+          detected_masks = outputs["instances"].pred_masks.to("cpu").numpy().astype('uint8')
+        
+        v = Visualizer(color_image[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW, metadata=custom_metadata)
+        out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
+        # cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
+        # cv2.waitKey(0)
+
+        masks_data["masks"] = detected_masks
+        masks_data["color_image"] = color_image
+        masks_data["depth_image"] = depth_image
+        device_masks[serial] = masks_data
+
+      for serial, masks_obj in device_masks.items():
+
+        # corners, ids = stageDetector.test(masks_obj["color_image"])
+        # for j in range(len(corners)):
+        #   coord = helpers.line_intersection((corners[j][0][0], corners[j][0][2]), (corners[j][0][1], corners[j][0][3]))
+        #   color_image = cv2.circle(masks_obj["color_image"], tuple(coord), 5, detected_color, 2)
+        #   # cv2.putText(masks_obj["color_image"], f"ID{ids[j]} Detected", tuple(coord), fontFace, fontScale, detected_color, thickness, lineType)
+
+        #   if ids[j] == 2:
+        #     depth = depth_image[coord[1], coord[0]]
+        #     # flip coords
+        #     stag_world_custom = p2w.pixel_to_world(coord[0], coord[1], depth, camera_matrix, device_transforms[serial]["rvec"], device_transforms[serial]["tvec"])
+        #     cv2.putText(masks_obj["color_image"], f"coord: {stag_world_custom}", tuple(coord), fontFace, fontScale, detected_color, thickness, lineType)
+        #     print(stag_world_custom)
+        
+        #   cv2.imshow(f"cam {serial}", masks_obj["color_image"])
+        # cv2.waitKey(0)
+        
+        for mask in masks_obj["masks"]:
+          contour, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+          contour = np.array(contour[0].reshape(-1, 2))
+          x, y = np.where(mask)
+          coords = np.column_stack((y, x))
+
+          depth = masks_obj["depth_image"][mask != 0]
+          
+          world_coords_seg = p2w.pixel_to_world(
+            coords, depth,
+            device_transforms[serial]['camera_matrix'],
+            device_transforms[serial]['rvec'],
+            device_transforms[serial]['tvec'],
+          )
+
+          rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
+          xyzrgb = np.column_stack((world_coords_seg, rgb))
+          # xyzrgb = helpers.Filter3DOutlier(xyzrgb)
+          # xyzrgb = helpers.FilterDistance(xyzrgb, 3000)
+          # print("xyzrgb after", xyzrgb.shape)
+          filtered_xyzrgb.append(xyzrgb)
+
+      view_count += 1
+      input("Press Enter to continue...")
+  
+      # fig = plt.figure()
+      # ax = fig.add_subplot(projection='3d')
+
+      # filtered_xyzrgb = helpers.Filter3DOutlier(filtered_xyzrgb, 3)
+      # print("point data after:", filtered_xyzrgb.shape)
+    # world_coords = helpers.FilterDistance(filtered_xyzrgb)
+    filtered_xyzrgb = np.vstack(filtered_xyzrgb)
+    filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb)
+    # # The list [1, 2, 3] means:
+    # #   split before column 1 (→ a)
+    # #   split before column 2 (→ b)
+    # #   split before column 3 (→ c)
+    # #   the rest (→ d)
+    # print(filtered_xyzrgb)
+    # xw, yw, zw, color = np.split(np.array(filtered_xyzrgb), [1, 2, 3], axis=1)
+    xyz_points, rgb_colors = np.split(filtered_xyzrgb, [3], axis=1)
+    print(rgb_colors.shape)
+    
+    print("xyz:", xyz_points.shape, "rgb:", rgb_colors.shape)
+
+    grid_res = 50
+    x_vals = np.linspace(0, CC.SQUARES_VERTICALLY * CC.SQUARE_LENGTH, grid_res)
+    y_vals = np.linspace(0, CC.SQUARES_HORIZONTALLY * CC.SQUARE_LENGTH, grid_res)
+    for y in y_vals:
+      for x in x_vals:
+        xyz_points = np.vstack((xyz_points, [x, y, 0.0]))
+        if x == 0 and y == 0:
+          rgb_colors = np.vstack((rgb_colors, [0, 1, 0]))
+        else:
+          rgb_colors = np.vstack((rgb_colors, [1, 0, 0]))
+        
+
+    # rgb_colors = cv2.cvtColor(rgb_colors.astype(np.uint8), cv2.COLOR_BGR2RGB)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz_points)
+    pcd.colors = o3d.utility.Vector3dVector(rgb_colors)
+    pcd.voxel_down_sample(voxel_size = 0.0005)
+    # pcd.estimate_normals(
+    #   search_param=o3d.geometry.KDTreeSearchParamHybrid(
+    #     radius=0.05,  # neighborhood size for normal calculation
+    #     max_nn=30     # max nearest neighbors
+    #   )
+    # )
+
+    # pcd.estimate_normals(
+    #   search_param=o3d.geometry.KDTreeSearchParamHybrid(
+    #     radius=0.05,  # neighborhood size for normal calculation
+    #     max_nn=30     # max nearest neighbors
+    #   )
+    # )
+    # pcd.orient_normals_to_align_with_direction([0, 0, -1])
+
+    # downsampled_pcd = pcd.voxel_down_sample(1)
+    # print(f"downsampled_pcd: {downsampled_pcd}")
+
+    # o3d.visualization.draw_geometries([downsampled_pcd])
+
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
+    # ===============================================================================================================================
+    initialised_models = []
+    unaligned_models = []
+    aligned_models = []
+    model_point_clouds = []
+    origin = [0, 0, 0]
+    color_count = 0
+    for colorstr, color_meshs in models.items():
+      for partstr, part in color_meshs.items():
+        mesh, path = part
+        transform = np.eye(4)
+        match colorstr:
+          case 'blue':
+            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+            mesh.rotate(R, center=origin)
+            transform  = alignment.create_transformation_matrix(
+              translation=[150, 100, -40]
+            )
+          case 'yellow':
+            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+            mesh.rotate(R, center=origin)
+            transform  = alignment.create_transformation_matrix(
+              translation=[150, 280, -40]
+            )
+          case 'gray':
+            transform  = alignment.create_transformation_matrix(
+              translation=[60, 180, -40]
+            )
+          case 'red':
+            transform  = alignment.create_transformation_matrix(
+              translation=[240, 200, -40]
+            )
+        mesh.transform(transform)
+        mesh.paint_uniform_color([0, 1, 0])
+        unaligned_models.append(mesh)
+        transformation, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+        model_point_clouds.append(model_pcd)
+        # model_pcd.voxel_down_sample(voxel_size = 0.0005)
+        # model_pcd.estimate_normals(
+        #   search_param=o3d.geometry.KDTreeSearchParamHybrid(
+        #     radius=0.05,  # neighborhood size for normal calculation
+        #     max_nn=30     # max nearest neighbors
+        #   )
+        # )
+
+        # constrained_transform = alignment.getConstrainedTranformation(model_pcd, pcd, colorstr, partstr, result)
+        aligned_model = copy.deepcopy(mesh)
+        aligned_model = aligned_model.transform(transformation)
+        aligned_model.paint_uniform_color([1, 0, 0])
+        aligned_models.append(aligned_model)
+
+      color_count += 1
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    others = [pcd, axis]
+    
+    all_objects = aligned_models + unaligned_models + others
+    # all_objects = others
+    o3d.visualization.draw_geometries(all_objects)
+
+  case 4:
+    # CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20)
+    # CC = cc(ARUCO_DICT=cv2.aruco.DICT_4X4_50, SQUARE_LENGTH=65, MARKER_LENGTH=48, SQUARES_VERTICALLY=6, SQUARES_HORIZONTALLY=4)
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+    world_coords = np.empty((0, 3), dtype=np.float32)
+    colors = np.empty((0, 3), dtype=np.float32)
+    # while True:
+    frames = realsense_camera.get_frames()
+    str = ''
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+      depth_image = frame_obj["depth_image"]
+      
+
+      marker_corners, marker_ids, charuco_corners, charuco_corner_ids,  marked_img = CC.getCornersAndIds(color_image)
+
+      camera_matrix = realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY]
+      distortion_coeff = realsense_camera.devices[serial][realsense_camera.DISTORTION_COEFFS_KEY]
+      print(f"cam {serial}: camera_matrix: {camera_matrix}")
+      print(f"cam {serial}: distortion_coeff: {distortion_coeff}")
+      rvec = np.empty(1)
+      tvec = np.empty(1)
+      # while (rvec)
+      _, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(charuco_corners, charuco_corner_ids, CC.BOARD, camera_matrix, distortion_coeff, rvec, tvec)
+      print(rvec, tvec)
+
+      h, w = depth_image.shape
+      xx, yy = np.meshgrid(np.arange(w), np.arange(h))
+      depth = depth_image.flatten()
+
+      # Filter out invalid depth (e.g., 0)
+      valid = depth > 0
+      xx = xx.flatten()[valid]
+      yy = yy.flatten()[valid]
+      depth = depth[valid]
+
+      pixel_coords = np.stack([xx, yy], axis=1)
+      world_coords_curr = p2w.pixel_to_world(pixel_coords, depth, camera_matrix, rvec, tvec)
+
+      world_coords = np.vstack([world_coords, world_coords_curr])
+      colors_curr = color_image[yy, xx][:, [2, 1, 0]].astype(np.float32) / 255.0
+      colors = np.vstack([colors, colors_curr])
+
+    cv2.waitKey(0)
+
+    # grid_res = 50
+    # x_vals = np.linspace(0, CC.SQUARES_VERTICALLY * CC.SQUARE_LENGTH, grid_res)
+    # y_vals = np.linspace(0, CC.SQUARES_HORIZONTALLY * CC.SQUARE_LENGTH, grid_res)
+    # for y in y_vals:
+    #   for x in x_vals:
+    #     # xyz_points.append([x, y, 0.0])  # Z = 0 means on the board plane
+    #     world_coords = np.vstack((world_coords, [x, y, 0.0]))
+    #     if x == 0 and y == 0:
+    #       # rgb_colors.append([0, 1, 0])  # green corner
+    #       colors = np.vstack((colors, [0, 1, 0]))
+    #     else:
+    #       # rgb_colors.append([1, 0, 0])  # red
+    #       colors = np.vstack((colors, [1, 0, 0]))
+
+    world_coords = np.column_stack((world_coords, colors))
+    world_coords = helpers.FilterDistance(world_coords)
+    
+    world_coords, colors = np.split(world_coords, [3], axis=1)
+    world_coords = np.vstack(world_coords)
+    colors = np.vstack(colors)
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(world_coords)
+    pcd.colors = o3d.utility.Vector3dVector(colors)
+    o3d.visualization.draw_geometries([pcd])
+
+  case 5:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+    # CC = cc(ARUCO_DICT=cv2.aruco.DICT_4X4_50, SQUARE_LENGTH=65, MARKER_LENGTH=48, SQUARES_VERTICALLY=6, SQUARES_HORIZONTALLY=4)
+
+    AVERAGING_LOOP_NUM = 10
+
+    # calc rvec tvec for devices
+    device_transforms = {}
+    
+    for i in range(AVERAGING_LOOP_NUM):
+      frames = realsense_camera.get_frames()
+      for serial, frame_obj in frames.items():
+        color_image = frame_obj["color_image"]
+        depth_image = frame_obj["depth_image"]
+
+        marker_corners, marker_ids, charuco_corners, charuco_corner_ids,  marked_img = CC.getCornersAndIds(color_image)
+
+        camera_matrix = realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY]
+        distortion_coeff = realsense_camera.devices[serial][realsense_camera.DISTORTION_COEFFS_KEY]
+        rvec = np.empty(1)
+        tvec = np.empty(1)
+        _, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(charuco_corners, charuco_corner_ids, CC.BOARD, camera_matrix, distortion_coeff, rvec, tvec)
+        # cv2.drawFrameAxes(color_image, camera_matrix, distortion_coeff, rvec, tvec, 20)
+        # cv2.imshow(f"cam {serial}", color_image)
+
+        device_info = {}
+        if serial in device_transforms.keys():
+          device_info = device_transforms[serial]
+        device_info.setdefault("rvec_accum", []).append(rvec)
+        device_info.setdefault("tvec_accum", []).append(tvec)
+
+        device_transforms.setdefault(serial, device_info)
+        # print(f"cam {serial}: {rvec.T}")
+      
+      # cv2.waitKey(0)
+
+    for serial, data in device_transforms.items():
+      # Use a robust average function
+      rvec_avg = helpers.average_rvecs(data["rvec_accum"])  # You must implement this!
+      tvec_avg = np.mean(np.stack(data["tvec_accum"], axis=0), axis=0)
+      # print(f"cam {serial} all rvecs: {device_transforms[serial]['rvec_accum']}")
+      # print(f"cam {serial} all tvecs: {device_transforms[serial]['tvec_accum']}")
+
+      device_transforms[serial] = {
+        "rvec": rvec_avg,
+        "tvec": tvec_avg
+      }
+      # print(f"cam {serial} rvec_avg: {rvec_avg}")
+      # print(f"cam {serial} tvec_avg: {tvec_avg}")
+    
+    world_coords = np.empty((0, 3), dtype=np.float32)
+    colors = np.empty((0, 3), dtype=np.float32)
+    frames = realsense_camera.get_frames()
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+      depth_image = frame_obj["depth_image"]
+
+      # cv2.drawFrameAxes(color_image, camera_matrix, distortion_coeff, device_transforms[serial]["rvec"], device_transforms[serial]["tvec"], 20)
+      # cv2.imshow(f"cam {serial}", color_image)
+
+      h, w = depth_image.shape
+      xx, yy = np.meshgrid(np.arange(w), np.arange(h))
+      depth = depth_image.flatten()
+
+      # Filter out invalid depth (e.g., 0)
+      valid = depth > 0
+      xx = xx.flatten()[valid]
+      yy = yy.flatten()[valid]
+      depth = depth[valid]
+
+      pixel_coords = np.stack([xx, yy], axis=1)
+      world_coords_curr = p2w.pixel_to_world(pixel_coords, depth, camera_matrix, device_transforms[serial]["rvec"], device_transforms[serial]["tvec"])
+
+      world_coords = np.vstack([world_coords, world_coords_curr])
+      colors_curr = color_image[yy, xx].astype(np.float32) / 255.0
+      colors = np.vstack([colors, colors_curr])
+    # cv2.waitKey(0)
+
+    xyzrgb = np.column_stack((world_coords, colors))
+    world_coords = helpers.FilterDistance(xyzrgb)
+
+    world_coords, colors = np.split(world_coords, [3], axis=1)
+    world_coords = np.vstack(world_coords)
+    colors = np.vstack(colors)
+
+    grid_res = 50
+    x_vals = np.linspace(0, CC.SQUARES_VERTICALLY * CC.SQUARE_LENGTH, grid_res)
+    y_vals = np.linspace(0, CC.SQUARES_HORIZONTALLY * CC.SQUARE_LENGTH, grid_res)
+    for y in y_vals:
+      for x in x_vals:
+        world_coords = np.vstack((world_coords, [x, y, 0.0]))
+        if x == 0 and y == 0:
+          colors = np.vstack((colors, [0, 1, 0]))
+        else:
+          colors = np.vstack((colors, [1, 0, 0]))
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(world_coords)
+    pcd.colors = o3d.utility.Vector3dVector(colors)
+
+    # model_path = "/home/anyone/Documents/masters/object_detection/3d_models/realsense_box.stl"
+    # model_mesh = o3d.io.read_triangle_mesh(model_path)
+
+    # # R = model_mesh.get_rotation_matrix_from_xyz((np.pi/2, np.pi/4, np.pi/4))
+    # R = model_mesh.get_rotation_matrix_from_xyz((-1*np.pi/2, np.pi/2, np.pi/4))
+    # model_mesh
+    # model_mesh.rotate(R, center=(0, 0, 0))
+    # model_mesh.translate((240, 270, -50))
+    # model_mesh.paint_uniform_color([0, 1, 0])
+
+    # # Align model to point cloud
+    # transformation, fitness, rmse = helpers.align_model_to_pointcloud_icp(model_mesh, pcd)
+    
+    # # Apply transformation to model
+    # aligned_model = copy.deepcopy(model_mesh)
+    # aligned_model = aligned_model.transform(transformation)
+    # aligned_model.paint_uniform_color([1, 0, 0])
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    # o3d.visualization.draw_geometries([model_mesh, aligned_model, pcd, axis])
+    o3d.visualization.draw_geometries([pcd, axis])
+
+  case 6:
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
+    initialised_models = []
+    origin = [0, 0, 0]
+
+    color_count = 0
+    for color in models.values():
+      for mesh in color.values():
+        transform  = alignment.create_transformation_matrix(
+          translation=[color_count*100, 0, 0]
+        )
+        mesh.transform(transform)
+        initialised_models.append(mesh)
+      color_count += 1
+    # for model_entry in os.scandir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply"):
+    #   if model_entry.is_file():
+    #     filename_with_extension = os.path.basename(model_entry.path)  # Extracts "document.pdf"
+    #     filename_without_extension = os.path.splitext(filename_with_extension)[0] # Splits and takes the first element
+    #     color, part = filename_without_extension.split('_')
+
+    #     mesh = o3d.io.read_triangle_mesh(model_entry.path)
+    #     mesh.scale(6, center=origin)
+
+    #     initialised_models.append(mesh)
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    o3d.visualization.draw_geometries(initialised_models + [axis])

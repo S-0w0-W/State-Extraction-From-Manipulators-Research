@@ -1,0 +1,230 @@
+import open3d as o3d
+import numpy as np
+from scipy.spatial.transform import Rotation
+from typing import List, Dict, Tuple
+import os, copy
+from collections import defaultdict
+
+class ColorICP:
+  def __init__(self, voxel_size: float = 0.02):
+    """
+    Initialize Color ICP processor
+    
+    Args:
+        voxel_size: Voxel size for downsampling (smaller = more detail, slower)
+    """
+    self.voxel_size = voxel_size
+      
+  def load_ply_model(self, filepath: str) -> o3d.geometry.PointCloud:
+    """Load a colored PLY file"""
+    pcd = o3d.io.read_point_cloud(filepath)
+    if len(pcd.points) == 0:
+        raise ValueError(f"Failed to load point cloud from {filepath}")
+    return pcd
+
+  def preprocess_pointcloud(self, pcd: o3d.geometry.PointCloud) -> o3d.geometry.PointCloud:
+    """Downsample and estimate normals"""
+    # Downsample
+    pcd_down = pcd.voxel_down_sample(self.voxel_size)
+    
+    # Estimate normals
+    pcd_down.estimate_normals(
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(
+            radius=self.voxel_size * 2, max_nn=30
+        )
+    )
+      
+    return pcd_down
+
+  def apply_initial_transformation(self, pcd: o3d.geometry.PointCloud, transformation: np.ndarray) -> o3d.geometry.PointCloud:
+    """Apply initial transformation matrix to point cloud"""
+    pcd_transformed = pcd.copy()
+    pcd_transformed.transform(transformation)
+    return pcd_transformed
+  
+def preprocess_pointcloud(pcd: o3d.geometry.PointCloud) -> o3d.geometry.PointCloud:
+  """Downsample and estimate normals"""
+  # Downsample
+  pcd_down = pcd.voxel_down_sample(0.02)
+  
+  # Estimate normals
+  pcd_down.estimate_normals(
+    search_param=o3d.geometry.KDTreeSearchParamHybrid(
+      radius=0.02 * 2, max_nn=30
+    )
+  )
+  
+  return pcd_down
+
+def run_color_icp(
+  source: o3d.geometry.PointCloud, 
+  target: o3d.geometry.PointCloud,
+  max_iterations: int = 1000,
+  relative_fitness: float = 1e-4,
+  relative_rmse: float = 1e-4
+  ) -> o3d.pipelines.registration.RegistrationResult:
+  """
+  Run Color ICP registration
+  
+  Args:
+    source: Source point cloud (model)
+    target: Target point cloud 
+    max_iterations: Maximum ICP iterations
+    relative_fitness: Convergence criteria for fitness
+    relative_rmse: Convergence criteria for RMSE
+      
+  Returns:
+    Registration result with transformation matrix
+  """
+  print(source.has_normals(), source.has_colors())
+  print(target.has_normals(), target.has_colors())
+
+  # Color ICP requires both geometry and color information
+  criteria = o3d.pipelines.registration.ICPConvergenceCriteria(
+    relative_fitness=relative_fitness,
+    relative_rmse=relative_rmse,
+    max_iteration=max_iterations
+  )
+  
+  # Run Color ICP
+  result = o3d.pipelines.registration.registration_colored_icp(
+    source, target,
+    max_correspondence_distance=10,
+    init=np.eye(4),
+    estimation_method=o3d.pipelines.registration.TransformationEstimationForColoredICP(
+      lambda_geometric=0.95
+    ),
+    criteria=criteria
+  )
+  
+  return result
+
+def create_transformation_matrix(
+  translation: List[float] = [0, 0, 0],
+  rotation: List[float] = [0, 0, 0], 
+  rotation_format: str = 'euler_xyz_deg',
+  scale: List[float] = [1, 1, 1]
+  ) -> np.ndarray:
+  """
+  Create a 4x4 transformation matrix from translation, rotation, and scale
+  
+  Args:
+      translation: [x, y, z] translation
+      rotation: Rotation in specified format
+      rotation_format: 'euler_xyz_deg', 'euler_xyz_rad', 'quaternion', 'matrix'
+      scale: [sx, sy, sz] scale factors
+      
+  Returns:
+      4x4 transformation matrix
+  """
+  # Create 4x4 identity matrix
+  transform = np.eye(4)
+  
+  # Handle rotation
+  if rotation_format == 'euler_xyz_deg':
+    rot_matrix = Rotation.from_euler('xyz', rotation, degrees=True).as_matrix()
+  elif rotation_format == 'euler_xyz_rad':
+    rot_matrix = Rotation.from_euler('xyz', rotation, degrees=False).as_matrix()
+  elif rotation_format == 'quaternion':
+    # Quaternion format: [x, y, z, w] or [w, x, y, z]
+    rot_matrix = Rotation.from_quat(rotation).as_matrix()
+  elif rotation_format == 'matrix':
+    rot_matrix = np.array(rotation)
+  else:
+    raise ValueError(f"Unknown rotation format: {rotation_format}")
+  
+  # Apply scale to rotation matrix
+  scale_matrix = np.diag(scale)
+  combined_matrix = rot_matrix @ scale_matrix
+  
+  # Set rotation+scale part (top-left 3x3)
+  transform[:3, :3] = combined_matrix
+  
+  # Set translation part (last column, first 3 rows)
+  transform[:3, 3] = translation
+  
+  return transform
+
+def GetFingerModelsFromDir(DIR: str):
+  origin = [0, 0, 0]  
+  models = defaultdict(dict)
+  for model_entry in os.scandir(DIR):
+    if model_entry.is_file():
+      filename_with_extension = os.path.basename(model_entry.path)  # Extracts "document.pdf"
+      filename_without_extension = os.path.splitext(filename_with_extension)[0] # Splits and takes the first element
+      color, part = filename_without_extension.split('_')
+
+      mesh = o3d.io.read_triangle_mesh(model_entry.path)
+      R = mesh.get_rotation_matrix_from_xyz((0, np.pi, 0))
+      mesh.rotate(R, center=origin)
+      mesh.scale(10, center=origin)
+      
+      # if part != "top" and part != "mid":
+      models[color][part] = [mesh, model_entry.path]
+
+  return models
+
+def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, initial_transform=None):
+  """
+  Align 3D model to point cloud using ICP
+  """
+
+  # Convert mesh to point cloud if needed
+  if isinstance(model_mesh, o3d.geometry.TriangleMesh):
+    model_pcd = model_mesh.sample_points_uniformly(number_of_points=30000)
+  else:
+    model_pcd = model_mesh
+  
+  # Apply initial transformation if provided
+  if initial_transform is not None:
+    model_pcd.transform(initial_transform)
+  
+  # ICP registration
+  threshold = 30  # Distance threshold
+  reg_p2p = o3d.pipelines.registration.registration_icp(
+    model_pcd, target_pointcloud, threshold,
+    estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+    criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=5000)
+  )
+
+  return reg_p2p.transformation, model_pcd
+
+def getConstrainedTranformation(source_pcd: o3d.geometry.PointCloud,  target_pcd: o3d.geometry.PointCloud, color: str, part: str, icp_res):
+  source_points = np.asarray(source_pcd.points)
+  target_points = np.asarray(target_pcd.points)
+  
+  R, t = icp_res.transformation[:3, :3], icp_res.transformation[:3, 3]
+  
+  rotation_obj = Rotation.from_matrix(R)
+  euler = rotation_obj.as_euler('xyz')  # Returns [rx, ry, rz] in radians
+  match part:
+    case ('top'):
+      euler[1] = 0.0  # Y rotation locked
+      euler[2] = 0.0  # z rotation locked
+      R_locked = Rotation.from_euler('xyz', euler).as_matrix()
+    case ('mid' | 'bot'):
+      euler[0] = 0.0  # X rotation locked
+      euler[2] = 0.0  # z rotation locked
+      R_locked = Rotation.from_euler('xyz', euler).as_matrix()
+
+  # Get correspondences
+  corres = np.asarray(icp_res.correspondence_set)
+
+  src_corr = source_points[corres[:, 0]]
+  tgt_corr = target_points[corres[:, 1]]
+
+  src_rotated = src_corr @ R_locked.T
+  t_locked = np.mean(tgt_corr - src_rotated, axis=0)
+
+  constrained_transform = np.eye(4)
+  constrained_transform[:3, :3] = R_locked
+  constrained_transform[:3, 3] = t_locked
+
+  return constrained_transform
+
+
+def recompute_translation(source_points, target_points, R_locked):
+  # source_points, target_points are Nx3 numpy arrays (correspondences)
+  src_rotated = source_points @ R_locked.T
+  t_locked = np.mean(target_points - src_rotated, axis=0)
+  return t_locked
