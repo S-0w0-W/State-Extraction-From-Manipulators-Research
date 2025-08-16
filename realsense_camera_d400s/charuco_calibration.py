@@ -8,12 +8,12 @@ class CharucoCalibrate:
     ARUCO_DICT = cv2.aruco.DICT_6X6_250,
     SQUARES_VERTICALLY = 7,
     SQUARES_HORIZONTALLY = 5,
-    SQUARE_LENGTH = 0.03,
-    MARKER_LENGTH = 0.015,
+    SQUARE_LENGTH = 49,
+    MARKER_LENGTH = 19,
     LENGTH_PX = 1500,
     MARGIN_PX = 20,
-    SAVE_NAME = 'ChArUco_Marker.png',
-    CHARUCO_PARAMS = cv2.aruco.DetectorParameters()
+    SAVE_NAME = 'charuco_marker.png',
+    CHARUCO_PARAMS = cv2.aruco.DetectorParameters_create()
   ):
     self.ARUCO_DICT = ARUCO_DICT
     self.SQUARES_VERTICALLY = SQUARES_VERTICALLY
@@ -24,22 +24,31 @@ class CharucoCalibrate:
     self.MARGIN_PX = MARGIN_PX
     self.SAVE_NAME = SAVE_NAME
     self.CHARUCO_PARAMS = CHARUCO_PARAMS
-
-    self.board = cv2.aruco.CharucoBoard(
-      (SQUARES_VERTICALLY, SQUARES_HORIZONTALLY),
+    self.ARUCO_DICT_OBJECT = cv2.aruco.Dictionary_get(ARUCO_DICT)
+    self.BOARD = cv2.aruco.CharucoBoard_create(
+      SQUARES_VERTICALLY, SQUARES_HORIZONTALLY,
       SQUARE_LENGTH,
       MARKER_LENGTH,
-      cv2.aruco.getPredefinedDictionary(ARUCO_DICT)
+      self.ARUCO_DICT_OBJECT
     )
-    self.charuco_dict = cv2.aruco.getPredefinedDictionary(ARUCO_DICT)
+
     self.imageShape = {}
 
   def show_board(self):
     size_ratio = self.SQUARES_HORIZONTALLY / self.SQUARES_VERTICALLY
-    board_img = cv2.aruco.CharucoBoard.generateImage(self.board, (self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
-    cv2.imshow("Charuco_board", board_img)
-  
-  def getCornersAndIds(self, type, image, save_loc = None, save_name = None):
+    # board_img = cv2.aruco.CharucoBoard.generateImage(self.board, (self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
+    board_img = self.BOARD.draw((self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
+
+    print("Measure marker and square now and press any key for next step")
+    cv2.imshow("Charuco Board", board_img)
+    cv2.waitKey(0)
+  def get_board(self):
+    size_ratio = self.SQUARES_HORIZONTALLY / self.SQUARES_VERTICALLY
+    # board_img = cv2.aruco.CharucoBoard.generateImage(self.board, (self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
+    board_img = self.BOARD.draw((self.LENGTH_PX, int(self.LENGTH_PX*size_ratio)), marginSize=self.MARGIN_PX)
+    return board_img
+
+  def getCornersAndIds(self, image):
     img_copy = image.copy()
 
     # Ensure image is RGB
@@ -49,19 +58,22 @@ class CharucoCalibrate:
     # Convert to grayscale for Charuco processing
     gray = cv2.cvtColor(img_copy, cv2.COLOR_BGR2GRAY)
 
+    self.CHARUCO_PARAMS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    self.CHARUCO_PARAMS.cornerRefinementWinSize = 5  # try 3–7
+    self.CHARUCO_PARAMS.cornerRefinementMinAccuracy = 0.01  # lower is more accurate but slower
+    self.CHARUCO_PARAMS.cornerRefinementMaxIterations = 50
+
     # Detect markers
     marker_corners, marker_ids, rejected_corners = cv2.aruco.detectMarkers(
-      img_copy, self.charuco_dict, parameters=self.CHARUCO_PARAMS
+      img_copy, self.ARUCO_DICT_OBJECT, parameters=self.CHARUCO_PARAMS
     )
-    marker_corners, marker_ids, _, _ =  cv2.aruco.refineDetectedMarkers(
-      img_copy, self.board, marker_corners, marker_ids, rejected_corners
+    cv2.aruco.refineDetectedMarkers(
+      img_copy, self.BOARD, marker_corners, marker_ids, rejected_corners
     )
-
-    self.imageShape.setdefault(type, img_copy.shape)
 
     if len(marker_corners) > 0:
       _, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(
-        marker_corners, marker_ids, gray, self.board
+        marker_corners, marker_ids, gray, self.BOARD
       )
 
       # Check if charuco_corners is valid before drawing
@@ -69,14 +81,9 @@ class CharucoCalibrate:
         cv2.aruco.drawDetectedCornersCharuco(img_copy, charuco_corners, charuco_ids)
 
       cv2.aruco.drawDetectedMarkers(img_copy, marker_corners, marker_ids)
+      return marker_corners, marker_ids, charuco_corners, charuco_ids, img_copy
 
-      marked_loc = save_loc + '/marked' if save_loc else None
-      if marked_loc:
-        if not os.path.isdir(marked_loc): os.makedirs(marked_loc)
-        cv2.imwrite(os.path.join(marked_loc, save_name + '.jpg'), img_copy)
-
-      return charuco_corners, charuco_ids, img_copy
-    return [], [], None
+    return [], [], [], [], img_copy
 
   def calibrate_list(self, images: list):
     all_corners, all_ids = []
@@ -141,5 +148,4 @@ class CharucoCalibrate:
     total_points += 1
 
     mean_error = total_error / total_points
-    return mean_error
-    
+    return mean_error, rvecs, tvecs
