@@ -9,6 +9,7 @@ class RealSenseCameraData:
   SERIAL_KEY = 'serial'
   CONFIG_KEY = 'config'
   PIPELINE_KEY = 'pipeline'
+  PIPELINE_PROFILE_KEY = 'pipeline_profile'
   CAMERA_MATRIX_KEY = 'camera_matrix'
   DISTORTION_COEFFS_KEY = 'distortion_coeffs'
 
@@ -42,24 +43,36 @@ class RealSenseCameraData:
     config.enable_stream(rs.stream.infrared, 2, *resolution, rs.format.y8, fps)
     return config
     
-  def get_frames(self):
+  def get_frames(self, include_ir: bool = False):
     device_frames = {}
     for serial, device in self.devices.items():
+      if include_ir:
+        camera_device = device[self.PIPELINE_PROFILE_KEY].get_device()
+        depth_sensor = camera_device.query_sensors()[0]
+        depth_sensor.set_option(rs.option.emitter_enabled, 1)
+
       frames = device[self.PIPELINE_KEY].wait_for_frames()
       align = rs.align(rs.stream.color)
 
       aligned_frames = align.process(frames)
 
-      depth_frame = aligned_frames.get_depth_frame()
-      color_frame = aligned_frames.get_color_frame()
-
       images = {}
+      # RGB
+      color_frame = aligned_frames.get_color_frame()
       images["color_image"] = np.asanyarray(color_frame.get_data())
-
+      # depth
+      depth_frame = aligned_frames.get_depth_frame()
       depth_scale = device[self.PIPELINE_KEY].get_active_profile().get_device().first_depth_sensor().get_depth_scale()
       raw_depth_frame = np.asanyarray(depth_frame.get_data())
       depth_mm = (raw_depth_frame.astype(np.float32) * depth_scale * 1000.0).astype(np.uint16)
       images["depth_image"] = depth_mm
+      # infrared
+      if include_ir:
+        left_ir_frame = frames.get_infrared_frame(1)  # Left IR image
+        images["left_ir_image"] = cv2.cvtColor(left_ir_frame, cv2.COLOR_GRAY2RGB)
+
+        right_ir_frame = frames.get_infrared_frame(2)  # Right IR image
+        images["left_ir_image"] = cv2.cvtColor(right_ir_frame, cv2.COLOR_GRAY2RGB)
       
       device_frames[serial] = images
 
@@ -70,6 +83,8 @@ class RealSenseCameraData:
       # Build config fresh per device
       config = self.build_config(device[self.SERIAL_KEY], resolution, fps)
       profile = device[self.PIPELINE_KEY].start(config)
+      device[self.PIPELINE_PROFILE_KEY] = profile
+
       color_profile = profile.get_stream(rs.stream.color)
       color_video_profile = color_profile.as_video_stream_profile()
       color_intrinsics = color_video_profile.get_intrinsics()
