@@ -29,10 +29,21 @@ def CreateDict(img_dir, annotation_json_path, isDepth = False):
         "segmentation": anno["segmentation"],
         "category_id": anno["category_id"]-1,
       }
+      if "keypoints" in anno:
+        obj["keypoints"] = anno["keypoints"]
+        obj["num_keypoints"] = anno.get("num_keypoints", int(len(anno["keypoints"]) / 3))
       objs.append(obj)
     record["annotations"] = objs
     dataset_dicts.append(record)
   return dataset_dicts
+
+def MergeDicts(datasets, isDepth=False):
+  merged = []
+  for dataset in datasets:
+    merged.extend(
+      CreateDict(dataset["images_path"], dataset["annotation_path"], isDepth)
+    )
+  return merged
 
 def RGBDMapper(dataset_dict):
   dataset_dict = dataset_dict.copy()

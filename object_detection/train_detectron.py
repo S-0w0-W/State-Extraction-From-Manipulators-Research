@@ -13,11 +13,16 @@ from detectron2.data.datasets import register_coco_instances
 OPTIONS = [
   "Train multi-finger whole",
   "Train multi-finger sections",
+  "Train multi-finger keypoint axis",
 ]
 
 CURR_DIR = str(Path.cwd())
 WHOLE_FINGER_CONFIG_FILE = CURR_DIR + "/configs/fingers_whole/finger_whole_training_setup.json"
 FINGER_SECTION_CONFIG_FILE = CURR_DIR + "/configs/finger_sections/finger_section_training_setup.json"
+FINGER_KEYPOINT_CONFIG_FILE = CURR_DIR + "/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
+
+COCO_SEG = "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+COCO_KEYPOINT = "COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"
 # haustorf"
 
 class Trainer(DefaultTrainer):
@@ -31,32 +36,42 @@ class Trainer(DefaultTrainer):
 def main():
   setup_logger()
 
-  display_message = "Select process to run:\n"
-  for index, option in enumerate(OPTIONS):
+  options = [
+    "Whole finger",
+    "Finger segment",
+    "Finger segment keypoints",
+  ]
+  display_message = "Select training type:\n"
+  for index, option in enumerate(options):
     display_message += f"[{index+1}] " + option + '\n'
   print(display_message)
   num = 1
   try:
-    num = int(input(f"Enter option (1-{len(OPTIONS)}): "))
-    if not (num > 0 and num <= len(OPTIONS)):
+    num = int(input(f"Enter option (1-{len(options)}): "))
+    if not (num > 0 and num <= len(options)):
       print('error: only listed values will be accepted')
-      return
   except ValueError:
     print('invalid input')
-    return
-  
+
   config_dir = ""
+  pre_trained_model = ""
   match num:
     case 1:
       config_dir = WHOLE_FINGER_CONFIG_FILE
+      pre_trained_model = COCO_SEG
     case 2:
       config_dir = FINGER_SECTION_CONFIG_FILE
+      pre_trained_model = COCO_SEG
+    case 3:
+      config_dir = FINGER_KEYPOINT_CONFIG_FILE
+      pre_trained_model = COCO_KEYPOINT
   
   with open(config_dir) as json_file:
     training_config = json.load(json_file)
+    print(training_config)
 
     cfg = get_cfg()
-    cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    cfg.merge_from_file(model_zoo.get_config_file(pre_trained_model))
     cfg.merge_from_file(training_config["config"])
   
     output_path =  os.path.join(CURR_DIR, "outputs", training_config["name"])
@@ -65,12 +80,17 @@ def main():
 
     is_depth = len(cfg.MODEL.PIXEL_MEAN) == 4
 
-    datasets = []
+    dataset_names = []
     for dataset in training_config["datasets"]:
-      datasetName = dataset["name"]
-      DatasetCatalog.register(datasetName, lambda: utils.CreateDict(dataset["images_path"], dataset["annotation_path"], is_depth))
-      datasets.append(datasetName)
-    cfg.DATASETS.TRAIN = tuple(datasets)
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    DatasetCatalog.register(merged_name, lambda: utils.MergeDicts(training_config["datasets"], is_depth))
+    if "keypoint_names" in training_config.keys():
+      MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
+      MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
+      MetadataCatalog.get(merged_name).thing_classes = ["bot", "mid", "top"]
+    cfg.DATASETS.TRAIN = (merged_name,)
 
     trainer = DefaultTrainer(cfg)
     trainer.resume_or_load(resume=False)
