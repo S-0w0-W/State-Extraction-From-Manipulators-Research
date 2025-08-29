@@ -823,3 +823,38 @@ match num:
     all_items = all_point_clouds + [axis] + all_meshs
     o3d.visualization.draw_geometries(all_items)
 
+  case 8:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    device_transforms = GetAvgDeviceRvecTvecs(1)
+
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+    custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    # print(f"xyz: {len(xyz)}")
+    # print(f"rgb: {len(rgb)}")
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz)
+    pcd.colors = o3d.utility.Vector3dVector(rgb)
+
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, True)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    # print(f"xyz: {len(xyz)}")
+    # print(f"rgb: {len(rgb)}")
+    pcd2 = o3d.geometry.PointCloud()
+    pcd2.points = o3d.utility.Vector3dVector(xyz)
+    pcd2.colors = o3d.utility.Vector3dVector(rgb)
+    pcd2.translate((250, 0, 0))
+
+    grid_pcd = makeCharucoGridPointCloud(50)
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    o3d.visualization.draw_geometries([pcd, pcd2, grid_pcd, axis])
