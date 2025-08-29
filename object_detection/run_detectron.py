@@ -858,3 +858,112 @@ match num:
 
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
     o3d.visualization.draw_geometries([pcd, pcd2, grid_pcd, axis])
+  case 9:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    device_transforms = GetAvgDeviceRvecTvecs(1)
+
+    # Instance seg detectron2 congig
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+    custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, True)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    # print(f"xyz: {len(xyz)}")
+    # print(f"rgb: {len(rgb)}")
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz)
+    pcd.colors = o3d.utility.Vector3dVector(rgb)
+
+    # voxel_down_sample
+    voxel_size = 0.5
+    pcd = pcd.voxel_down_sample(voxel_size)
+
+    # remove_statistical_outlier
+    pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+    pcd.estimate_normals(
+      search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size*2, max_nn=30)
+    )
+
+    points = np.asarray(pcd.points)
+    normals = np.asarray(pcd.normals)
+
+    # # remove_radius_outlier
+    # pcd, ind = pcd.remove_radius_outlier(
+    #   nb_points=30,   # require at least this many neighbors
+    #   radius=5.0      # mm or world units
+    # )
+
+    # Edge detection via normal difference
+    edges = []
+    threshold = np.deg2rad(60)  # e.g. 30° sharpness
+    pcd_tree = o3d.geometry.KDTreeFlann(pcd)
+
+    for i, n in enumerate(normals):
+        [_, idx, _] = pcd_tree.search_knn_vector_3d(points[i], 20)
+        for j in idx:
+            angle = np.arccos(np.clip(np.dot(n, normals[j]), -1.0, 1.0))
+            if np.deg2rad(80) < angle < np.deg2rad(100):
+                edges.append(points[i])
+                break
+
+    edge_pcd = o3d.geometry.PointCloud()
+    edge_pcd.points = o3d.utility.Vector3dVector(np.array(edges))
+
+    unaligned_models = []
+    aligned_models = []
+    model_point_clouds = []
+    origin = [0, 0, 0]
+    color_count = 0
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
+    for colorstr, color_meshs in models.items():
+      for partstr, part in color_meshs.items():
+        mesh, path = part
+        transform = np.eye(4)
+        match colorstr:
+          case 'blue':
+            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+            mesh.rotate(R, center=origin)
+            transform  = alignment.create_transformation_matrix(
+              translation=[160, 100, -35]
+            )
+          case 'yellow':
+            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+            mesh.rotate(R, center=origin)
+            transform  = alignment.create_transformation_matrix(
+              translation=[150, 265, -35]
+            )
+          case 'gray':
+            transform  = alignment.create_transformation_matrix(
+              translation=[70, 180, -35]
+            )
+          case 'red':
+            transform  = alignment.create_transformation_matrix(
+              translation=[230, 190, -35]
+            )
+        mesh.transform(transform)
+        mesh.paint_uniform_color([0, 1, 0])
+        unaligned_models.append(mesh)
+        transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+        # res = alignment.run_color_icp(model_pcd, pcd)
+        model_point_clouds.append(model_pcd)
+
+        aligned_model = copy.deepcopy(mesh)
+        for transform in transformations:
+          aligned_model = aligned_model.transform(transform)
+        aligned_model.paint_uniform_color([1, 0, 0])
+        aligned_models.append(aligned_model)
+        print(f"{colorstr} {partstr} done")
+      color_count += 1
+
+    grid_pcd = makeCharucoGridPointCloud(50)
+    all_meshs = unaligned_models + aligned_models
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    all_items =  [pcd, grid_pcd, edge_pcd.paint_uniform_color([1,0,0]),  axis]
+    o3d.visualization.draw_geometries(all_items)

@@ -59,7 +59,7 @@ def preprocess_pointcloud(pcd: o3d.geometry.PointCloud) -> o3d.geometry.PointClo
 def run_color_icp(
   source: o3d.geometry.PointCloud, 
   target: o3d.geometry.PointCloud,
-  max_iterations: int = 1000,
+  max_iterations: int = 20,
   relative_fitness: float = 1e-4,
   relative_rmse: float = 1e-4
   ) -> o3d.pipelines.registration.RegistrationResult:
@@ -89,12 +89,8 @@ def run_color_icp(
   # Run Color ICP
   result = o3d.pipelines.registration.registration_colored_icp(
     source, target,
-    max_correspondence_distance=10,
-    init=np.eye(4),
-    estimation_method=o3d.pipelines.registration.TransformationEstimationForColoredICP(
-      lambda_geometric=0.95
-    ),
-    criteria=criteria
+    max_correspondence_distance=3,
+    criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=30)
   )
   
   return result
@@ -145,7 +141,7 @@ def create_transformation_matrix(
   
   return transform
 
-def GetFingerModelsFromDir(DIR: str):
+def GetFingerModelsFromDir(DIR: str, scale:float = 10.8):
   origin = [0, 0, 0]  
   models = defaultdict(dict)
   for model_entry in os.scandir(DIR):
@@ -157,14 +153,14 @@ def GetFingerModelsFromDir(DIR: str):
       mesh = o3d.io.read_triangle_mesh(model_entry.path)
       R = mesh.get_rotation_matrix_from_xyz((0, np.pi, 0))
       mesh.rotate(R, center=origin)
-      mesh.scale(10, center=origin)
+      mesh.scale(scale, center=origin)
       
       # if part != "top" and part != "mid":
       models[color][part] = [mesh, model_entry.path]
 
   return models
 
-def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, initial_transform=None):
+def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_plane=False, initial_transform=None):
   """
   Align 3D model to point cloud using ICP
   """
@@ -175,19 +171,37 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, initial_transfo
   else:
     model_pcd = model_mesh
   
+  method = o3d.pipelines.registration.TransformationEstimationPointToPoint()
+  if use_point_to_plane:
+    voxel_size = 0.5
+    model_pcd.estimate_normals(
+      search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size*2, max_nn=30)
+    )
+    method = o3d.pipelines.registration.TransformationEstimationPointToPlane()
+
   # Apply initial transformation if provided
   if initial_transform is not None:
     model_pcd.transform(initial_transform)
-  
+  transforms = []
   # ICP registration
-  threshold = 30  # Distance threshold
+  distance_threshold = 5  # Distance threshold
   reg_p2p = o3d.pipelines.registration.registration_icp(
-    model_pcd, target_pointcloud, threshold,
-    estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
-    criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=5000)
+    model_pcd, target_pointcloud, distance_threshold,
+    estimation_method=method,
+    criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50)
   )
+  transforms.append(reg_p2p.transformation)
 
-  return reg_p2p.transformation, model_pcd
+  # ICP registration
+  # distance_threshold = 1  # Distance threshold
+  # reg_p2p = o3d.pipelines.registration.registration_icp(
+  #   model_pcd, target_pointcloud, distance_threshold, reg_p2p.transformation,
+  #   estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+  #   criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=1000)
+  # )
+  # transforms.append(reg_p2p.transformation)
+
+  return transforms, model_pcd
 
 def getConstrainedTranformation(source_pcd: o3d.geometry.PointCloud,  target_pcd: o3d.geometry.PointCloud, color: str, part: str, icp_res):
   source_points = np.asarray(source_pcd.points)
