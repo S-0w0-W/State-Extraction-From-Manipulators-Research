@@ -223,6 +223,8 @@ options = [
   "Plot entire image",
   "plot charuco section all",
   "test color icp",
+  "pointcloud smoothing",
+  "rgbd filter testing",
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -747,25 +749,77 @@ match num:
     o3d.visualization.draw_geometries([red_box_1_pcd, green_box_1_pcd, red_box_1, green_box_1, combined_pcd, axis])
     # o3d.visualization.draw_geometries([red_box_1, green_box_1, combined_pcd, axis])
 
+  case 7:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
 
-    color_count = 0
-    for color in models.values():
-      for mesh in color.values():
-        transform  = alignment.create_transformation_matrix(
-          translation=[color_count*100, 0, 0]
-        )
-        mesh.transform(transform)
-        initialised_models.append(mesh)
-      color_count += 1
-    # for model_entry in os.scandir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply"):
-    #   if model_entry.is_file():
-    #     filename_with_extension = os.path.basename(model_entry.path)  # Extracts "document.pdf"
-    #     filename_without_extension = os.path.splitext(filename_with_extension)[0] # Splits and takes the first element
-    #     color, part = filename_without_extension.split('_')
+    device_transforms = GetAvgDeviceRvecTvecs(1)
 
-    #     mesh = o3d.io.read_triangle_mesh(model_entry.path)
-    #     mesh.scale(6, center=origin)
+    # Instance seg detectron2 congig
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+    custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
 
-    #     initialised_models.append(mesh)
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    # print(f"xyz: {len(xyz)}")
+    # print(f"rgb: {len(rgb)}")
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz)
+    pcd.colors = o3d.utility.Vector3dVector(rgb)
+
+    all_point_clouds = [pcd]
+    all_meshs = []
+
+    # voxel_down_sample
+    voxel_size = 0.5
+    temp = copy.deepcopy(pcd)
+    temp = temp.voxel_down_sample(voxel_size)
+    temp.translate((250, 0, 0))
+    all_point_clouds.append(temp)
+
+    # remove_statistical_outlier
+    temp = copy.deepcopy(pcd)
+    temp, ind = temp.remove_statistical_outlier(nb_neighbors=5, std_ratio=0.5)
+    temp.translate((500, 0, 0))
+    all_point_clouds.append(temp)
+
+    # remove_radius_outlier
+    temp = copy.deepcopy(pcd)
+    temp, ind = temp.remove_radius_outlier(
+      nb_points=15,   # require at least this many neighbors
+      radius=5.0      # mm or world units
+    )
+    temp.translate((750, 0, 0))
+    all_point_clouds.append(temp)
+
+    # estimate_normals then mesh
+    voxel_size = 5
+    temp = copy.deepcopy(pcd)
+    temp.estimate_normals(
+      search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size*2, max_nn=30)
+    )
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+      temp, depth=8
+    )
+    mesh.translate((1000, 250, 0))
+    all_meshs.append(mesh)
+
+    mesh.compute_vertex_normals()
+    mesh = mesh.filter_smooth_simple(number_of_iterations=5)
+    mesh.compute_vertex_normals()
+    temp = mesh.sample_points_poisson_disk(number_of_points=200000)
+    temp.translate((1000, 0, 0))
+    all_point_clouds.append(temp)
+
+    grid_pcd = makeCharucoGridPointCloud(50)
+
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
-    o3d.visualization.draw_geometries(initialised_models + [axis])
+    # all_meshs = unaligned_models + aligned_models
+    # all_items = all_meshs + all_point_clouds
+    all_items = all_point_clouds + [axis] + all_meshs
+    o3d.visualization.draw_geometries(all_items)
+

@@ -22,7 +22,7 @@ def Filter3DOutlier(array, z_score_threshold = 2.5):
 
   return filtered_arr
 
-def FilterDistance(array, upper_bound = [300, 420, 0], lower_bound = (0, 0, -300)):
+def FilterDistance(array, upper_bound = [300, 420, -30], lower_bound = (0, 0, -300)):
   arr_copy = array
   if not isinstance(arr_copy, np.ndarray):
     print('NOT NP')
