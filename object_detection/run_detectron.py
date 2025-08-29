@@ -91,10 +91,10 @@ custom_metadata.thing_classes = ["Blue", "Grey", "Red", "Yellow"]  # Set your cl
 options = [
   "Run on saved images",
   "Run with realsense camera",
-  "Run using charuco plotting",
+  "Run using charuco plotting + icp fitting",
   "Plot entire image",
   "plot charuco section all",
-  "open3d model import"
+  "test color icp",
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -577,9 +577,48 @@ match num:
     o3d.visualization.draw_geometries([pcd, axis])
 
   case 6:
-    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
-    initialised_models = []
+    box_mesh = o3d.io.read_triangle_mesh("/home/anyone/Documents/masters/object_detection/3d_models/realsense_box.stl")
+
     origin = [0, 0, 0]
+    gap = 50
+    vert_gap = 60
+    num_points = 20000
+    
+    red_box_1 = copy.deepcopy(box_mesh)
+    red_box_1.paint_uniform_color([1, 0, 0])
+    R = red_box_1.get_rotation_matrix_from_xyz((np.pi/4, np.pi/4, np.pi))
+    # red_box_1.rotate(R, center=red_box_1.get_center())
+    red_box_1.translate((200, vert_gap//2, -1*gap))
+    red_box_1_pcd = red_box_1.sample_points_uniformly(number_of_points=num_points)
+
+    red_box_2 = copy.deepcopy(box_mesh)
+    red_box_2.paint_uniform_color([1, 0, 0])
+    red_box_2.translate((200, 0, 0))
+    red_box_2_pcd = red_box_2.sample_points_uniformly(number_of_points=num_points)
+
+    green_box_2 = copy.deepcopy(box_mesh)
+    green_box_2.paint_uniform_color([0, 1, 0])
+    green_box_2.translate((200, vert_gap, 0))
+    green_box_2_pcd = green_box_2.sample_points_uniformly(number_of_points=num_points)
+
+    combined_pcd = red_box_2_pcd + green_box_2_pcd
+
+    green_box_1 = copy.deepcopy(box_mesh)
+    green_box_1.paint_uniform_color([0, 1, 0])
+    R = green_box_1.get_rotation_matrix_from_xyz((-np.pi/4, -np.pi/4, np.pi))
+    # green_box_1.rotate(R, center=green_box_1.get_center())
+    green_box_1.translate((200, vert_gap//2, gap))
+    green_box_1_pcd = green_box_1.sample_points_uniformly(number_of_points=num_points)
+
+    res_red_1 = alignment.run_color_icp(red_box_1_pcd, combined_pcd)
+    red_box_1.transform(res_red_1.transformation)
+    res_green_1 = alignment.run_color_icp(green_box_1_pcd, combined_pcd)
+    green_box_1.transform(res_green_1.transformation)
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    o3d.visualization.draw_geometries([red_box_1_pcd, green_box_1_pcd, red_box_1, green_box_1, combined_pcd, axis])
+    # o3d.visualization.draw_geometries([red_box_1, green_box_1, combined_pcd, axis])
+
 
     color_count = 0
     for color in models.values():
