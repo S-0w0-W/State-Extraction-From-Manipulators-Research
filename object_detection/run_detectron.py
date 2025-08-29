@@ -1,6 +1,7 @@
 import torch, detectron2, numpy as np, os, json, cv2, random, sys
 import open3d as o3d
 from cares_lib.vision.STagDetector import STagDetector
+from collections import defaultdict
 
 import utils.pixel_to_world as p2w
 import utils.helper as helpers
@@ -20,12 +21,9 @@ from cares_lib.vision.STagDetector import STagDetector
 from realsense_camera_d400s.charuco_calibration import CharucoCalibrate as cc
 from realsense_camera_d400s.camera_data import RealSenseCameraData as RS
 
-
-TRAINING_JSON_PATH = "/home/anyone/Documents/masters/object_detection/images/training/Gripper_has_depth(1)/1040971_front_top_left/annotations/instances.json"
-TRAINING_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/training/front_top_left/rgb"
-RGBD_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgbd.yaml"
-RGB_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgb.yaml"
 RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgb_val.yaml"
+FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/rgb_val.yaml"
+FINGER_KEYPOINT_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
 
 class RGBDPredictor:
   def __init__(self, cfg):
@@ -48,6 +46,136 @@ class RGBDPredictor:
     with torch.no_grad():
       outputs = self.model(inputs)
     return outputs
+
+RVEC_KEY = 'rvec'
+TVEC_KEY = 'tvec'
+def GetAvgDeviceRvecTvecs(num_avg: int = 10):
+  device_transforms = {}
+  for _ in range(num_avg):
+    frames = realsense_camera.get_frames()
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+
+      _, _, charuco_corners, charuco_corner_ids,  _ = CC.getCornersAndIds(color_image)
+
+      camera_matrix = realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY]
+      distortion_coeff = realsense_camera.devices[serial][realsense_camera.DISTORTION_COEFFS_KEY]
+      rvec = np.empty(1)
+      tvec = np.empty(1)
+      _, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(charuco_corners, charuco_corner_ids, CC.BOARD, camera_matrix, distortion_coeff, rvec, tvec)
+
+      device_info = {}
+      if serial in device_transforms.keys():
+        device_info = device_transforms[serial]
+      device_info.setdefault("rvec_accum", []).append(rvec)
+      device_info.setdefault("tvec_accum", []).append(tvec)
+      device_transforms.setdefault(serial, device_info)
+
+  for serial, data in device_transforms.items():
+    rvec_avg = helpers.average_rvecs(data["rvec_accum"])
+    tvec_avg = np.mean(np.stack(data["tvec_accum"], axis=0), axis=0)
+    device_transforms[serial] = {
+      RVEC_KEY: rvec_avg,
+      TVEC_KEY: tvec_avg
+    }
+
+  return device_transforms
+
+def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:int = 1, bilat_smoothing: bool = False, median_filter: bool = False):
+  device_transforms = GetAvgDeviceRvecTvecs()
+  metadata = MetadataCatalog.get(dataset_name)
+  class_names = metadata.thing_classes
+
+  view_count = 0
+  filtered_xyzrgb = []
+  while view_count < num_views:
+    device_masks = {}
+    predictor = RGBDPredictor(detectron2_config) if is_depth else DefaultPredictor(detectron2_config)
+    for serial, device in realsense_camera.devices.items():
+      masks_data = {}
+      detected_masks = []
+      detected_classes = []
+      depth_image = np.empty(1)
+      outputs = None
+
+      # detected_seg_threshold = 2 if serial == '211222063916' else 3
+      while (len(detected_masks) < 2):
+        print((len(detected_masks)))
+        all_frames = realsense_camera.get_frames()
+        color_image = all_frames[serial]["color_image"]
+        depth_image = all_frames[serial]["depth_image"]
+        if bilat_smoothing:
+          depth_float_bilat_smoothing = depth_image.astype(np.float32)
+          depth_image = cv2.bilateralFilter(depth_float_bilat_smoothing, d=15, sigmaColor=5, sigmaSpace=80)
+        if median_filter:
+          depth_float_median_filter = depth_image.astype(np.float32)
+          depth_image = cv2.medianBlur(depth_float_median_filter, 5)
+
+        outputs = predictor(color_image)
+        detected_masks = outputs["instances"].pred_masks.to("cpu").numpy().astype('uint8')
+        detected_classes = outputs["instances"].pred_classes.to("cpu").numpy()
+
+      masks_data["masks"] = detected_masks
+      masks_data["classes"] = detected_classes
+      masks_data["color_image"] = color_image
+      masks_data["depth_image"] = depth_image
+      device_masks[serial] = masks_data
+
+    device_bitmasks = {}
+    for serial, masks_obj in device_masks.items():
+      color_bitmasks = defaultdict(list)
+      for mask, class_id in zip(masks_obj["masks"], masks_obj["classes"]):
+        color = class_names[class_id]
+        color_bitmasks[color].append(mask)
+
+        contour, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        contour = np.array(contour[0].reshape(-1, 2))
+        x, y = np.where(mask)
+        coords = np.column_stack((y, x))
+
+        depth = masks_obj["depth_image"][mask != 0]
+
+        world_coords_seg = p2w.pixel_to_world(
+          coords, depth,
+          realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY],
+          device_transforms[serial][RVEC_KEY],
+          device_transforms[serial][TVEC_KEY],
+        )
+
+        rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
+        xyzrgb = np.column_stack((world_coords_seg, rgb))
+        filtered_xyzrgb.append(xyzrgb)
+      device_bitmasks[serial] = {
+        cls: np.bitwise_or.reduce(masks, axis=0)
+        for cls, masks in color_bitmasks.items()
+      }
+    view_count += 1
+    print(f"capture {view_count}")
+    # input("Press Enter to continue...")
+  filtered_xyzrgb = np.vstack(filtered_xyzrgb)
+  filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb)
+
+  xyz_points, rgb_colors = np.split(filtered_xyzrgb, [3], axis=1)
+
+  return xyz_points, rgb_colors, device_bitmasks
+
+def makeCharucoGridPointCloud(grid_resolution):
+  grid_xyz = np.empty((0, 3), dtype=np.float32)
+  grid_rgb = np.empty((0, 3), dtype=np.float32)
+  x_vals = np.linspace(0, CC.SQUARES_VERTICALLY * CC.SQUARE_LENGTH, grid_resolution)
+  y_vals = np.linspace(0, CC.SQUARES_HORIZONTALLY * CC.SQUARE_LENGTH, grid_resolution)
+  for y in y_vals:
+    for x in x_vals:
+      grid_xyz = np.vstack((grid_xyz, [x, y, 0.0]))
+      if x == 0 and y == 0:
+        grid_rgb = np.vstack((grid_rgb, [0, 1, 0]))
+      else:
+        grid_rgb = np.vstack((grid_rgb, [1, 0, 0]))
+  grid_pcd = o3d.geometry.PointCloud()
+  grid_pcd.points = o3d.utility.Vector3dVector(grid_xyz)
+  grid_pcd.colors = o3d.utility.Vector3dVector(grid_rgb)
+
+  return grid_pcd
 
 realsense_camera = RS()
 # realsense_camera.set_config_for_color_depth()

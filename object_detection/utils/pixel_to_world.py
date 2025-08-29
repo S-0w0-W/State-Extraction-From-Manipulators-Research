@@ -24,10 +24,6 @@ def cam_to_world(camCoord, rotMatrix, transMatrix):
   # Ensure tvec is also a column vector
   tvec = np.asarray(transMatrix).reshape(3, 1)
 
-  print(f"R_inv: {R_inv.shape}")
-  print(f"camCoord: {camCoord.T.shape}")
-  print(f"tvec: {tvec.shape}")
-
   # Inverse transform: X_world = R.T @ (X_cam - t)
   worldCoord = R_inv @ (camCoord - tvec)
 
