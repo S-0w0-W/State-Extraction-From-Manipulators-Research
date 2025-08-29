@@ -83,4 +83,20 @@ def average_rvecs(rvec_list):
   rvec_avg, _ = cv2.Rodrigues(R_avg_orthonormal)
   return rvec_avg
 
+def has_overlap(mask, x, y, radius):
+  """
+  mask   : 2D numpy array (uint8 or bool)
+  x, y   : pixel coordinate (col, row)
+  radius : half-width of square region
+  """
+  h, w = mask.shape
+
+  # Clip region so it stays inside image
+  x1 = max(x - radius, 0)
+  x2 = min(x + radius, w - 1)
+  y1 = max(y - radius, 0)
+  y2 = min(y + radius, h - 1)
+
+  region = mask[y1:y2+1, x1:x2+1]
+  return np.any(region)   # True if any overlap
 
