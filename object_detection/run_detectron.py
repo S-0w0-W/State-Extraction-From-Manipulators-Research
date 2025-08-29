@@ -265,21 +265,38 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_camera, cam_serial
 
   return detected_axis, num_instances, parts_list
 
+class KeypointVisualizer(Visualizer):
+  def draw_instance_predictions(self, predictions, kp_names, kp_colors):
+    vis_output = super().draw_instance_predictions(predictions)
+
+    if predictions.has("pred_keypoints"):
+      keypoints = predictions.pred_keypoints.cpu().numpy()
+      for instance_keypoints in keypoints:
+        for idx, (x, y, prob) in enumerate(instance_keypoints):
+          name = kp_names[idx]
+          color = tuple(kp_colors[name])
+          self.draw_circle((x, y), radius=4, color=color)
+    return vis_output
+
 realsense_camera = RS()
 # realsense_camera.set_config_for_color_depth()
 realsense_camera.start_all_pipelines()
 
 cfg = get_cfg()
-cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
-cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+cfg.merge_from_file(model_zoo.get_config_file("COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"))
+cfg.merge_from_file(FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH)
 
 is_depth = len(cfg.MODEL.PIXEL_MEAN) == 4
 
-
-custom_metadata = MetadataCatalog.get("multi_finger")
-custom_metadata.thing_classes = ["Blue", "Grey", "Red", "Yellow"]  # Set your class names here
+custom_metadata = MetadataCatalog.get("finger_keypoint_axis")
+# custom_metadata.thing_classes = ["Blue", "Grey", "Red", "Yellow"]  # Set your class names here
+custom_metadata.thing_classes = ["bot", "mid", "top"]  # Set your class names here
 # custom_metadata.thing_classes = ["top", "mid", "bottom"]  # Set your class names here
 # custom_metadata.thing_colors = [(7, 129, 156), (155, 164, 166), (217, 63, 39), (235, 228, 69)]  # Set your class names here
+
+# MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
+# MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
+# MetadataCatalog.get(merged_name).thing_classes = ["bot", "mid", "top"]
 
 # TEST_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/val/test/rgb"
 # NUM_VIS = 10
@@ -352,6 +369,34 @@ match num:
       cv2.imshow("results", out.get_image()[:, :, ::-1])
       cv2.waitKey(0)
   case 2:
+    # Instance seg detectron2 congig
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+
+    # keypoint axis detectron2 config
+    keypoint_training_config = {}
+    with open(FINGER_KEYPOINT_CONFIG_FILE) as json_file:
+      keypoint_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in keypoint_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    keypoints_cfg = get_cfg()
+    keypoints_cfg.merge_from_file(model_zoo.get_config_file("COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"))
+    keypoints_cfg.merge_from_file(FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH)
+    keypoints_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).keypoint_names = keypoint_training_config["keypoint_names"]
+    MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(keypoint_training_config["keypoint_flip_map"])]
+    MetadataCatalog.get(merged_name).thing_classes = keypoint_training_config["thing_classes"]
+
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+
     while True:
       if cv2.waitKey(1) & 0xFF == ord('q'):
         realsense_camera.stop_all_pipelines()
@@ -365,10 +410,18 @@ match num:
         color_image = frame["color_image"]
         depth_image = frame["depth_image"]
 
-        predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
-        outputs = predictor(color_image)
-        v = Visualizer(color_image[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW, metadata=custom_metadata)
-        out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
+        seg_predictor = RGBDPredictor(whole_finger_seg_config) if is_depth else DefaultPredictor(whole_finger_seg_config)
+        keypoint_predictor = RGBDPredictor(keypoints_cfg) if is_depth else DefaultPredictor(keypoints_cfg)
+
+        seg_outputs = seg_predictor(color_image)
+        kp_outputs = keypoint_predictor(color_image)
+
+        seg_viz = Visualizer(color_image[:, :, ::-1], metadata=whole_finger_seg_custom_metadata)
+        out = seg_viz.draw_instance_predictions(seg_outputs["instances"].to("cpu"))
+
+        kp_viz = KeypointVisualizer(out.get_image()[:, :, ::-1], metadata=keypoints_custom_metadata)
+        out = kp_viz.draw_instance_predictions(kp_outputs["instances"].to("cpu"), keypoint_training_config["keypoint_names"], keypoint_training_config["keypoint_colors"])
+
         cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
   case 3:
     # saved_calibration_data = None
