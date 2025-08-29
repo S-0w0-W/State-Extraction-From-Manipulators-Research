@@ -279,47 +279,7 @@ class KeypointVisualizer(Visualizer):
     return vis_output
 
 realsense_camera = RS()
-# realsense_camera.set_config_for_color_depth()
 realsense_camera.start_all_pipelines()
-
-cfg = get_cfg()
-cfg.merge_from_file(model_zoo.get_config_file("COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"))
-cfg.merge_from_file(FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH)
-
-is_depth = len(cfg.MODEL.PIXEL_MEAN) == 4
-
-custom_metadata = MetadataCatalog.get("finger_keypoint_axis")
-# custom_metadata.thing_classes = ["Blue", "Grey", "Red", "Yellow"]  # Set your class names here
-custom_metadata.thing_classes = ["bot", "mid", "top"]  # Set your class names here
-# custom_metadata.thing_classes = ["top", "mid", "bottom"]  # Set your class names here
-# custom_metadata.thing_colors = [(7, 129, 156), (155, 164, 166), (217, 63, 39), (235, 228, 69)]  # Set your class names here
-
-# MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
-# MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
-# MetadataCatalog.get(merged_name).thing_classes = ["bot", "mid", "top"]
-
-# TEST_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/val/test/rgb"
-# NUM_VIS = 10
-
-# dir_obj = os.listdir(TEST_IMAGES_PATH)
-# for img_name in random.sample(dir_obj, NUM_VIS):
-  # img_path = os.path.join(TEST_IMAGES_PATH, img_name)
-  # img = None
-  # if not os.path.isfile(img_path):
-  #   continue
-  # try:
-  #   img = np.load(img_path).astype("float32")
-  # except:
-  #   img = cv2.imread(img_path)
-  
-  # print(is_depth)
-  # predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
-  # outputs = predictor(img)
-  # v = Visualizer(img[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW)
-  # out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
-  # cv2.imshow("results", out.get_image()[:, :, ::-1])
-  # cv2.waitKey(0)
-
 
 options = [
   "Run on saved images",
@@ -347,6 +307,14 @@ except ValueError:
 
 match num:
   case 1:
+    # Instance seg detectron2 congig
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+
     TEST_IMAGES_PATH = "/home/anyone/Documents/masters/object_detection/images/val/test/rgb"
     NUM_VIS = 10
 
@@ -362,7 +330,7 @@ match num:
         img = cv2.imread(img_path)
       
       print(is_depth)
-      predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+      predictor = RGBDPredictor(whole_finger_seg_config) if is_depth else DefaultPredictor(whole_finger_seg_config)
       outputs = predictor(img)
       v = Visualizer(img[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW)
       out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
@@ -424,6 +392,14 @@ match num:
 
         cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
   case 3:
+    # Instance seg detectron2 congig
+    whole_finger_seg_config = get_cfg()
+    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get("multi_finger")
+    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+
     # saved_calibration_data = None
     # with open("/home/anyone/Documents/masters/calibration_data_factory.json") as f:
     #   saved_calibration_data = json.load(f)
@@ -470,7 +446,7 @@ match num:
     filtered_xyzrgb = []
     while view_count < NUM_VIEWS:
       device_masks = {}
-      predictor = RGBDPredictor(cfg) if is_depth else DefaultPredictor(cfg)
+      predictor = RGBDPredictor(whole_finger_seg_config) if is_depth else DefaultPredictor(whole_finger_seg_config)
       for serial, device in realsense_camera.devices.items():
         masks_data = {}
         detected_masks = []
@@ -485,7 +461,7 @@ match num:
           outputs = predictor(color_image)
           detected_masks = outputs["instances"].pred_masks.to("cpu").numpy().astype('uint8')
         
-        v = Visualizer(color_image[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW, metadata=custom_metadata)
+        v = Visualizer(color_image[:, :, ::-1], scale=1, instance_mode=ColorMode.IMAGE_BW, metadata=whole_finger_seg_custom_metadata)
         out = v.draw_instance_predictions(outputs["instances"].to("cpu"))
         # cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
         # cv2.waitKey(0)
@@ -574,26 +550,12 @@ match num:
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz_points)
     pcd.colors = o3d.utility.Vector3dVector(rgb_colors)
-    pcd.voxel_down_sample(voxel_size = 0.0005)
-    # pcd.estimate_normals(
-    #   search_param=o3d.geometry.KDTreeSearchParamHybrid(
-    #     radius=0.05,  # neighborhood size for normal calculation
-    #     max_nn=30     # max nearest neighbors
-    #   )
-    # )
-
-    # pcd.estimate_normals(
-    #   search_param=o3d.geometry.KDTreeSearchParamHybrid(
-    #     radius=0.05,  # neighborhood size for normal calculation
-    #     max_nn=30     # max nearest neighbors
-    #   )
-    # )
-    # pcd.orient_normals_to_align_with_direction([0, 0, -1])
-
-    # downsampled_pcd = pcd.voxel_down_sample(1)
-    # print(f"downsampled_pcd: {downsampled_pcd}")
-
-    # o3d.visualization.draw_geometries([downsampled_pcd])
+    pcd.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.0)
+    pcd.voxel_down_sample(voxel_size = 1)
+    pcd.estimate_normals(
+      search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=2, max_nn=30)
+    )
+    pcd.orient_normals_consistent_tangent_plane(k=15)
 
     models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
     # ===============================================================================================================================
@@ -631,7 +593,8 @@ match num:
         mesh.transform(transform)
         mesh.paint_uniform_color([0, 1, 0])
         unaligned_models.append(mesh)
-        transformation, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+        transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+        # res = alignment.run_color_icp(model_pcd, pcd)
         model_point_clouds.append(model_pcd)
         # model_pcd.voxel_down_sample(voxel_size = 0.0005)
         # model_pcd.estimate_normals(
@@ -643,7 +606,8 @@ match num:
 
         # constrained_transform = alignment.getConstrainedTranformation(model_pcd, pcd, colorstr, partstr, result)
         aligned_model = copy.deepcopy(mesh)
-        aligned_model = aligned_model.transform(transformation)
+        for transform in transformations:
+          aligned_model = aligned_model.transform(transform)
         aligned_model.paint_uniform_color([1, 0, 0])
         aligned_models.append(aligned_model)
 
