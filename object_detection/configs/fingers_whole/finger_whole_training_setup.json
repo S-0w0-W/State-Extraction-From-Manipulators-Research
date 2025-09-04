@@ -1,11 +1,21 @@
 {
   "name": "multifinger-whole",
-  "config": "/home/anyone/Documents/masters/object_detection/configs/rgb.yaml",
+  "config": "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb.yaml",
   "datasets": [
     {
-      "name": "finger_whole_both",
-      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/multi-finger-seg_both_ends/train/_annotations.coco.json",
-      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/multi-finger-seg_both_ends/train"
+      "name": "blue_grey_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/blue_grey_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/blue_grey_corner_seg/train"
+    },
+    {
+      "name": "red_blue_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/red_blue_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/red_blue_corner_seg/train"
+    },
+    {
+      "name": "yellow_red_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train"
     }
   ]
 }
