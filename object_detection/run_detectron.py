@@ -82,7 +82,7 @@ def GetAvgDeviceRvecTvecs(num_avg: int = 10):
 
   return device_transforms
 
-def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:int = 1, bilat_smoothing: bool = False, median_filter: bool = False):
+def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:int = 1, alignment_correction_transforms:dict = None, bilat_smoothing: bool = False, median_filter: bool = False):
   device_transforms = GetAvgDeviceRvecTvecs()
   metadata = MetadataCatalog.get(dataset_name)
   class_names = metadata.thing_classes
@@ -91,7 +91,7 @@ def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:in
   filtered_xyzrgb = []
   while view_count < num_views:
     device_masks = {}
-    predictor = RGBDPredictor(detectron2_config) if is_depth else DefaultPredictor(detectron2_config)
+    predictor = DefaultPredictor(detectron2_config)
     for serial, device in realsense_camera.devices.items():
       masks_data = {}
       detected_masks = []
@@ -99,8 +99,7 @@ def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:in
       depth_image = np.empty(1)
       outputs = None
 
-      # detected_seg_threshold = 2 if serial == '211222063916' else 3
-      while (len(detected_masks) < 2):
+      while (len(detected_masks) < 3):
         print((len(detected_masks)))
         all_frames = realsense_camera.get_frames()
         color_image = all_frames[serial]["color_image"]
@@ -143,6 +142,12 @@ def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:in
           device_transforms[serial][TVEC_KEY],
         )
 
+        if alignment_correction_transforms and serial in alignment_correction_transforms.keys():
+          transform = alignment_correction_transforms[serial]
+          R = transform[:3, :3]  # 3x3 rotation
+          t = transform[:3, 3]   # translation vector
+          world_coords_seg = world_coords_seg @ R.T + t
+
         rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
         xyzrgb = np.column_stack((world_coords_seg, rgb))
         filtered_xyzrgb.append(xyzrgb)
@@ -154,7 +159,7 @@ def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:in
     print(f"capture {view_count}")
     # input("Press Enter to continue...")
   filtered_xyzrgb = np.vstack(filtered_xyzrgb)
-  filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb)
+  filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb, [280, 350, 0])
 
   xyz_points, rgb_colors = np.split(filtered_xyzrgb, [3], axis=1)
 
@@ -279,6 +284,107 @@ class KeypointVisualizer(Visualizer):
           self.draw_circle((x, y), radius=4, color=color)
     return vis_output
 
+def getDevicePointclouds(realsense_obj, device_transforms):
+  device_pcds = {}
+  voxel_size=0.5
+  frames = realsense_obj.get_frames()
+  for serial, frame_obj in frames.items():
+    color_image = frame_obj["color_image"]
+    depth_image = frame_obj["depth_image"]
+
+    h, w = depth_image.shape
+    xx, yy = np.meshgrid(np.arange(w), np.arange(h))
+    depth = depth_image.flatten()
+
+    # Filter out invalid depth (e.g., 0)
+    valid = depth > 0
+    xx = xx.flatten()[valid]
+    yy = yy.flatten()[valid]
+    depth = depth[valid]
+
+    pixel_coords = np.stack([xx, yy], axis=1)
+    world_coords_curr = p2w.pixel_to_world(
+      pixel_coords, depth,
+      realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY],
+      device_transforms[serial][RVEC_KEY],
+      device_transforms[serial][TVEC_KEY],
+    )
+    colors_curr = color_image[yy, xx][:, [2, 1, 0]].astype(np.float32) / 255.0
+
+    xyzrgb = np.column_stack((world_coords_curr, colors_curr))
+    world_coords = helpers.FilterDistance(xyzrgb, [280, 350, 0])
+
+    world_coords, colors = np.split(world_coords, [3], axis=1)
+    world_coords = np.vstack(world_coords)
+    colors = np.vstack(colors)
+
+    curr_pcd = o3d.geometry.PointCloud()
+    curr_pcd.points = o3d.utility.Vector3dVector(world_coords)
+    curr_pcd.colors = o3d.utility.Vector3dVector(colors)
+
+    pcd_down = curr_pcd.voxel_down_sample(voxel_size)
+
+    device_pcds[serial]= pcd_down
+  return device_pcds
+
+# frames formate:
+# {
+#   id: [color_np_array_image, depth_np_array_image]
+#   ... 
+# }
+def getDeviceAlignmentTransformation(realsense_obj, device_transforms, with_color_icp:bool = False) -> dict:
+  device_pcds = getDevicePointclouds(realsense_obj, device_transforms)
+  print(f"device_pcds: {device_pcds}")
+
+  voxel_size=0.5
+  count = 0
+  transforms = defaultdict()
+  target_pcd = None
+  cumulative_target = copy.deepcopy(target_pcd)
+  cumulative_target_with_color_icp = copy.deepcopy(target_pcd)
+  for serial, source_pcd in device_pcds.items():
+    print(f"count: {count}")
+    if count == 0:
+      target_pcd = cumulative_target = cumulative_target_with_color_icp = source_pcd
+      count += 1
+      continue
+
+    icp_res = o3d.pipelines.registration.registration_icp(
+      source_pcd, cumulative_target, 7,
+      estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+      criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=80)
+    )
+    transformed_source_pcd = copy.deepcopy(source_pcd)
+    transformed_source_pcd.transform(icp_res.transformation)
+    cumulative_target += transformed_source_pcd
+
+    cumulative_target_with_normals = copy.deepcopy(cumulative_target_with_color_icp)
+    cumulative_target_with_normals.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+    transformed_source_pcd_with_normals = copy.deepcopy(transformed_source_pcd)
+    transformed_source_pcd_with_normals.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+
+    transforms[serial] = icp_res.transformation
+
+    if with_color_icp:
+      # Colored ICP is better if you have RGB
+      color_icp_res = o3d.pipelines.registration.registration_colored_icp(
+        transformed_source_pcd_with_normals, cumulative_target_with_normals,
+        max_correspondence_distance=voxel_size,   # use voxel_size here
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+          relative_fitness=1e-5,
+          relative_rmse=1e-5,
+          max_iteration=50
+        )
+      )
+      transformed_source_pcd.transform(color_icp_res.transformation)
+      cumulative_target_with_color_icp += transformed_source_pcd
+
+      transforms[serial] = color_icp_res.transformation
+
+    count += 1
+
+  return transforms
+
 realsense_camera = RS()
 realsense_camera.start_all_pipelines()
 
@@ -294,6 +400,7 @@ options = [
   "model fitting with filters",
   "transform using axis detection",
   "test icp on captured pointclouds",
+  "fit model with pointcloud icp transforms"
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -340,11 +447,21 @@ match num:
       cv2.waitKey(0)
   case 2:
     # Instance seg detectron2 congig
-    whole_finger_seg_config = get_cfg()
-    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
-    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
-    whole_finger_seg_custom_metadata = MetadataCatalog.get("multi_finger")
-    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    whole_finger_training_config = {}
+    with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
+      whole_finger_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in whole_finger_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    whole_finger_seg_cfg = get_cfg()
+    whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
 
     # keypoint axis detectron2 config
     keypoint_training_config = {}
@@ -365,7 +482,7 @@ match num:
     MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(keypoint_training_config["keypoint_flip_map"])]
     MetadataCatalog.get(merged_name).thing_classes = keypoint_training_config["thing_classes"]
 
-    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
+    is_depth = len(whole_finger_seg_cfg.MODEL.PIXEL_MEAN) == 4
 
     while True:
       if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -380,16 +497,16 @@ match num:
         color_image = frame["color_image"]
         depth_image = frame["depth_image"]
 
-        seg_predictor = RGBDPredictor(whole_finger_seg_config) if is_depth else DefaultPredictor(whole_finger_seg_config)
+        seg_predictor = RGBDPredictor(whole_finger_seg_cfg) if is_depth else DefaultPredictor(whole_finger_seg_cfg)
         keypoint_predictor = RGBDPredictor(keypoints_cfg) if is_depth else DefaultPredictor(keypoints_cfg)
 
         seg_outputs = seg_predictor(color_image)
         kp_outputs = keypoint_predictor(color_image)
 
-        seg_viz = Visualizer(color_image[:, :, ::-1], metadata=whole_finger_seg_custom_metadata)
+        seg_viz = Visualizer(color_image[:, :, ::-1], metadata=whole_finger_seg_custom_metadata, instance_mode=ColorMode.IMAGE_BW)
         out = seg_viz.draw_instance_predictions(seg_outputs["instances"].to("cpu"))
 
-        kp_viz = KeypointVisualizer(out.get_image()[:, :, ::-1], metadata=keypoints_custom_metadata)
+        kp_viz = KeypointVisualizer(out.get_image()[:, :, ::-1], metadata=keypoints_custom_metadata, instance_mode=ColorMode.IMAGE_BW)
         out = kp_viz.draw_instance_predictions(kp_outputs["instances"].to("cpu"), keypoint_training_config["keypoint_names"], keypoint_training_config["keypoint_colors"])
 
         cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
@@ -953,7 +1070,7 @@ match num:
     pcd.points = o3d.utility.Vector3dVector(xyz)
     pcd.colors = o3d.utility.Vector3dVector(rgb)
 
-    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, True)
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, None, True)
     xyz = np.vstack(xyz)
     rgb = np.vstack(rgb)
     # print(f"xyz: {len(xyz)}")
@@ -980,7 +1097,7 @@ match num:
     custom_metadata = MetadataCatalog.get("multi_finger")
     MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
 
-    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, True)
+    xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, None, True)
     xyz = np.vstack(xyz)
     rgb = np.vstack(rgb)
     # print(f"xyz: {len(xyz)}")
@@ -1081,16 +1198,26 @@ match num:
 
     device_transforms = GetAvgDeviceRvecTvecs(1)
 
-    # Instance seg detectron2 congig
-    whole_finger_seg_config = get_cfg()
-    whole_finger_seg_config.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
-    whole_finger_seg_config.merge_from_file(RBG_VAL_CONFIG_PATH)
-    is_depth = len(whole_finger_seg_config.MODEL.PIXEL_MEAN) == 4
-    custom_metadata = MetadataCatalog.get("multi_finger")
-    MetadataCatalog.get("multi_finger").thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    whole_finger_training_config = {}
+    with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
+      whole_finger_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in whole_finger_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    whole_finger_seg_cfg = get_cfg()
+    whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    metadata = MetadataCatalog.get(merged_name)
+    class_names = metadata.thing_classes
 
     # get fingers pointcloud
-    xyz, rgb, device_masks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger" , 3, True)
+    xyz, rgb, device_masks = getInstanceSegmentedPointCloud(whole_finger_seg_cfg, merged_name , 3, None, True)
     xyz = np.vstack(xyz)
     rgb = np.vstack(rgb)
     # print(f"xyz: {len(xyz)}")
@@ -1174,6 +1301,7 @@ match num:
               R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
               mesh.rotate(R, center=origin)
 
+          if not (finger_axis[colorstr] and finger_axis[colorstr][partstr]): continue
           real_world_coord = finger_axis[colorstr][partstr][0]['keypoints']['center'][0]
           unaligned_models.append(mesh)
 
@@ -1348,3 +1476,145 @@ match num:
 
     o3d.visualization.draw_geometries(list(capture_pcds.values()) + [cumulative_target, cumulative_target_with_color_icp, axis])
 
+  case 12:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    device_transforms = GetAvgDeviceRvecTvecs()
+
+    whole_finger_training_config = {}
+    with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
+      whole_finger_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in whole_finger_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    whole_finger_seg_cfg = get_cfg()
+    whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    metadata = MetadataCatalog.get(merged_name)
+    class_names = metadata.thing_classes
+
+    device_alignment_transforms = getDeviceAlignmentTransformation(realsense_camera, device_transforms)
+
+    print(device_alignment_transforms)
+
+    xyz, rgb, device_masks = getInstanceSegmentedPointCloud(whole_finger_seg_cfg, merged_name , 3, device_alignment_transforms, True)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz)
+    pcd.colors = o3d.utility.Vector3dVector(rgb)
+    voxel_size = 0.5
+    pcd = pcd.voxel_down_sample(voxel_size)
+    pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+    training_config = {}
+    with open(FINGER_KEYPOINT_CONFIG_FILE) as json_file:
+      training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    keypoints_cfg = get_cfg()
+    keypoints_cfg.merge_from_file(model_zoo.get_config_file("COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"))
+    keypoints_cfg.merge_from_file(FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH)
+
+    is_depth = len(keypoints_cfg.MODEL.PIXEL_MEAN) == 4
+
+    custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
+    MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
+    MetadataCatalog.get(merged_name).thing_classes = training_config["thing_classes"]
+
+    if len(training_config.keys()) > 0:
+      finger_axis = defaultdict(
+        lambda: defaultdict(list)
+      )
+
+      num_detected = 0
+      while(num_detected < 6):
+        all_frames = realsense_camera.get_frames()
+
+        num_detected = 0
+        for serial, frame in all_frames.items():
+          if serial not in ["211422061480", "211422062075"]: continue
+          detected_axis, num_detected, part_list = getJointAxisKeypoints(keypoints_cfg, frame, merged_name, realsense_camera, serial, training_config["axis_dimensions"], device_transforms)
+
+          # filter parts into their respective colors/segmentation classes
+          for part in part_list:
+            for color, mask in device_masks[serial].items():
+              keypoint_x, keypoint_y = part['center_pixel_coord'][0], part['center_pixel_coord'][1]
+              if helpers.has_overlap(mask, keypoint_x, keypoint_y, 10):
+                finger_axis[color.lower()][part["name"]].append(part)
+
+      for color, parts in finger_axis.items():
+        print(f"{color}:")
+        for part_name, part in parts.items():
+          print(f"    {part_name}")
+
+      unaligned_models = []
+      aligned_models = []
+      axis_points = []
+      axis_point_colours = []
+      model_axis = []
+      origin = [0, 0, 0]
+      color_count = 0
+      models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
+      for colorstr, color_meshs in models.items():
+        for partstr, part in color_meshs.items():
+          mesh, path = part
+          transform = np.eye(4)
+          match colorstr:
+            case 'blue':
+              R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+              mesh.rotate(R, center=origin)
+            case 'yellow':
+              R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+              mesh.rotate(R, center=origin)
+          if not (finger_axis[colorstr] and finger_axis[colorstr][partstr]): continue
+          real_world_coord = finger_axis[colorstr][partstr][0]['keypoints']['center'][0]
+          unaligned_models.append(mesh)
+
+          for keypoint_name in training_config["keypoint_names"]:
+            axis_points.append(finger_axis[colorstr][partstr][0]['keypoints'][keypoint_name][0])
+            axis_point_colours.append(training_config["keypoint_colors"][keypoint_name])
+
+          print(f"{colorstr} {partstr} reprojection error: {finger_axis[colorstr][partstr][0]['pnp_reprojection_err']}")
+
+          # translate
+          real_world_coord = np.array(real_world_coord)
+          current_center = mesh.get_center()
+          translation = real_world_coord - current_center
+          mesh.translate(translation)
+          transform = None
+          if colorstr == "blue" or colorstr == "gray":
+            mesh.translate((15, 15, 0))
+          else:
+            mesh.translate((-15, -15, 0))
+
+          transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+
+          aligned_model = copy.deepcopy(mesh)
+          for transform in transformations:
+            aligned_model = aligned_model.transform(transform)
+          aligned_model.paint_uniform_color([1, 0, 0])
+          aligned_models.append(aligned_model)
+          print(f"{colorstr} {partstr} done")
+
+      axis_pcd = o3d.geometry.PointCloud()
+      axis_pcd.points = o3d.utility.Vector3dVector(np.vstack(axis_points))
+      axis_pcd.colors = o3d.utility.Vector3dVector(np.vstack(axis_point_colours))
+
+      grid_pcd = makeCharucoGridPointCloud(50)
+
+      axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+      all_items = aligned_models + [pcd, grid_pcd, axis]
+      o3d.visualization.draw_geometries(all_items)

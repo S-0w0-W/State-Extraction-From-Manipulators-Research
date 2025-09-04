@@ -141,7 +141,7 @@ def create_transformation_matrix(
   
   return transform
 
-def GetFingerModelsFromDir(DIR: str, scale:float = 10.8):
+def GetFingerModelsFromDir(DIR: str, scale:float = 10.5):
   origin = [0, 0, 0]  
   models = defaultdict(dict)
   for model_entry in os.scandir(DIR):
@@ -188,7 +188,7 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_pl
   reg_p2p = o3d.pipelines.registration.registration_icp(
     model_pcd, target_pointcloud, distance_threshold,
     estimation_method=method,
-    criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50)
+    criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
   )
   transforms.append(reg_p2p.transformation)
 
