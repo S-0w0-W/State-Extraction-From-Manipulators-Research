@@ -21,7 +21,8 @@ from cares_lib.vision.STagDetector import STagDetector
 from realsense_camera_d400s.charuco_calibration import CharucoCalibrate as cc
 from realsense_camera_d400s.camera_data import RealSenseCameraData as RS
 
-RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/rgb_val.yaml"
+FINGER_WHOLE_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/finger_whole_training_setup.json"
+RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
 FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/rgb_val.yaml"
 FINGER_KEYPOINT_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
 
@@ -292,6 +293,7 @@ options = [
   "rgbd filter testing",
   "model fitting with filters",
   "transform using axis detection",
+  "test icp on captured pointclouds",
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -1231,3 +1233,118 @@ match num:
       # all_items = all_meshs + all_point_clouds
       all_items = aligned_models + model_axis + [pcd, grid_pcd, axis]
       o3d.visualization.draw_geometries(all_items)
+  
+  case 11:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    device_transforms = GetAvgDeviceRvecTvecs()
+
+    whole_finger_training_config = {}
+    with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
+      whole_finger_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in whole_finger_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    whole_finger_seg_cfg = get_cfg()
+    whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    metadata = MetadataCatalog.get(merged_name)
+    class_names = metadata.thing_classes
+
+    capture_pcds = {}
+    voxel_size=0.5
+    frames = realsense_camera.get_frames()
+    count = 0
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+      depth_image = frame_obj["depth_image"]
+
+      h, w = depth_image.shape
+      xx, yy = np.meshgrid(np.arange(w), np.arange(h))
+      depth = depth_image.flatten()
+
+      # Filter out invalid depth (e.g., 0)
+      valid = depth > 0
+      xx = xx.flatten()[valid]
+      yy = yy.flatten()[valid]
+      depth = depth[valid]
+
+      pixel_coords = np.stack([xx, yy], axis=1)
+      world_coords_curr = p2w.pixel_to_world(
+        pixel_coords, depth,
+        realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY],
+        device_transforms[serial][RVEC_KEY],
+        device_transforms[serial][TVEC_KEY],
+      )
+      colors_curr = color_image[yy, xx][:, [2, 1, 0]].astype(np.float32) / 255.0
+
+      xyzrgb = np.column_stack((world_coords_curr, colors_curr))
+      world_coords = helpers.FilterDistance(xyzrgb, [280, 350, 0])
+
+      world_coords, colors = np.split(world_coords, [3], axis=1)
+      world_coords = np.vstack(world_coords)
+      colors = np.vstack(colors)
+
+      curr_pcd = o3d.geometry.PointCloud()
+      curr_pcd.points = o3d.utility.Vector3dVector(world_coords)
+      curr_pcd.colors = o3d.utility.Vector3dVector(colors)
+
+      pcd_down = curr_pcd.voxel_down_sample(voxel_size)
+      # pcd_down.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+
+      capture_pcds[serial]= pcd_down
+
+    # for serial, pcd in capture_pcds.items():
+    #   print(f"serial: {serial}\npcd: {pcd}")
+
+    target_pcd = capture_pcds["211422061480"]
+    cumulative_target = copy.deepcopy(target_pcd)
+    cumulative_target_with_color_icp = copy.deepcopy(target_pcd)
+    for serial in ["211222063916", "211422062075"]:
+      print(f"serial: {serial}\npcd: {capture_pcds[serial]}")
+      source_pcd = capture_pcds[serial]
+
+      reg_p2p = o3d.pipelines.registration.registration_icp(
+        source_pcd, cumulative_target, 7,
+        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+        criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=80)
+      )
+      transformed_source_pcd = copy.deepcopy(source_pcd)
+      transformed_source_pcd.transform(reg_p2p.transformation)
+      cumulative_target += transformed_source_pcd
+
+      cumulative_target_with_normals = copy.deepcopy(cumulative_target_with_color_icp)
+      cumulative_target_with_normals.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+      transformed_source_pcd_with_normals = copy.deepcopy(transformed_source_pcd)
+      transformed_source_pcd_with_normals.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+
+      # Colored ICP is better if you have RGB
+      reg_p2p = o3d.pipelines.registration.registration_colored_icp(
+        transformed_source_pcd_with_normals, cumulative_target_with_normals,
+        max_correspondence_distance=voxel_size,   # use voxel_size here
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+          relative_fitness=1e-5,
+          relative_rmse=1e-5,
+          max_iteration=50
+        )
+      )
+      transformed_source_pcd.transform(reg_p2p.transformation)
+      cumulative_target_with_color_icp += transformed_source_pcd
+      # cumulative_target = curr_pcd.voxel_down_sample(voxel_size)
+      # cumulative_target.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+    print(f"cumulative_target: {cumulative_target}")
+    grid_pcd = makeCharucoGridPointCloud(50)
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+
+    cumulative_target.translate((500, 0, 0))
+    cumulative_target_with_color_icp.translate((1000, 0, 0))
+
+    o3d.visualization.draw_geometries(list(capture_pcds.values()) + [cumulative_target, cumulative_target_with_color_icp, axis])
+
