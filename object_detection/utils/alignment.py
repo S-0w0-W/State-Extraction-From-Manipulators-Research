@@ -141,9 +141,9 @@ def create_transformation_matrix(
   
   return transform
 
-def GetFingerModelsFromDir(DIR: str, scale:float = 10.5):
-  origin = [0, 0, 0]  
-  models = defaultdict(dict)
+def GetFingerModelsFromDir(DIR: str, scale:float = 10.5, turn_to_pcd:bool = False, flatten:bool = False):
+  origin = [0, 0, 0]
+  models = defaultdict(dict) if not flatten else []
   for model_entry in os.scandir(DIR):
     if model_entry.is_file():
       filename_with_extension = os.path.basename(model_entry.path)  # Extracts "document.pdf"
@@ -154,20 +154,27 @@ def GetFingerModelsFromDir(DIR: str, scale:float = 10.5):
       R = mesh.get_rotation_matrix_from_xyz((0, np.pi, 0))
       mesh.rotate(R, center=origin)
       mesh.scale(scale, center=origin)
-      
-      # if part != "top" and part != "mid":
-      models[color][part] = [mesh, model_entry.path]
+
+      if turn_to_pcd: mesh = mesh.sample_points_uniformly(number_of_points=5000)
+
+      if flatten:
+        mesh_obj = {}
+        mesh_obj['path'] = color, part
+        mesh_obj['model'] = mesh
+        models.append(mesh_obj)
+      else:
+        models[color][part] = mesh
 
   return models
 
-def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_plane=False, initial_transform=None):
+def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_plane=False, initial_translate=None):
   """
   Align 3D model to point cloud using ICP
   """
 
   # Convert mesh to point cloud if needed
   if isinstance(model_mesh, o3d.geometry.TriangleMesh):
-    model_pcd = model_mesh.sample_points_uniformly(number_of_points=30000)
+    model_pcd = model_mesh.sample_points_uniformly(number_of_points=5000)
   else:
     model_pcd = model_mesh
   
@@ -180,8 +187,10 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_pl
     method = o3d.pipelines.registration.TransformationEstimationPointToPlane()
 
   # Apply initial transformation if provided
-  if initial_transform is not None:
-    model_pcd.transform(initial_transform)
+  if initial_translate is not None:
+    current_center = model_pcd.get_center()
+    translation = initial_translate - current_center
+    model_pcd.translate(translation)
   transforms = []
   # ICP registration
   distance_threshold = 5  # Distance threshold
@@ -191,6 +200,7 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_pl
     criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
   )
   transforms.append(reg_p2p.transformation)
+  model_pcd.transform(reg_p2p.transformation)
 
   # ICP registration
   # distance_threshold = 1  # Distance threshold
@@ -200,7 +210,9 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_pl
   #   criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=1000)
   # )
   # transforms.append(reg_p2p.transformation)
+  # model_pcd.transform(reg_p2p.transformation)
 
+  model_pcd.paint_uniform_color([1, 0, 0])
   return transforms, model_pcd
 
 def getConstrainedTranformation(source_pcd: o3d.geometry.PointCloud,  target_pcd: o3d.geometry.PointCloud, color: str, part: str, icp_res):

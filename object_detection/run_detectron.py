@@ -15,6 +15,7 @@ from detectron2.config import get_cfg
 from detectron2.data import MetadataCatalog, DatasetCatalog, detection_utils, build_detection_train_loader
 from detectron2.modeling import build_model
 from detectron2.checkpoint import DetectionCheckpointer
+from detectron2.data import transforms as T
 
 sys.path.insert(0, '/home/anyone/Documents/masters')
 from cares_lib.vision.STagDetector import STagDetector
@@ -128,8 +129,6 @@ def getInstanceSegmentedPointCloud(detectron2_config, dataset_name, num_views:in
         color = class_names[class_id]
         color_bitmasks[color].append(mask)
 
-        contour, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-        contour = np.array(contour[0].reshape(-1, 2))
         x, y = np.where(mask)
         coords = np.column_stack((y, x))
 
@@ -241,6 +240,7 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_camera, cam_serial
       None,
       flags=cv2.SOLVEPNP_P3P
     )
+    print(f"{part_rvec}, {part_tvec}")
 
     projected_points, _ = cv2.projectPoints(
       np.array(obj_points, dtype=np.float32), part_rvec, part_tvec, camera_matrix, None
@@ -446,6 +446,14 @@ match num:
       cv2.imshow("results", out.get_image()[:, :, ::-1])
       cv2.waitKey(0)
   case 2:
+    def run_inference(image, transform, model):
+      height, width = image.shape[:2]
+      image = transform.get_transform(image).apply_image(image)
+      image = image.astype("float32").transpose(2, 0, 1)
+      inputs = {"image": torch.as_tensor(image).cuda(), "height": height, "width": width}
+      with torch.no_grad():
+        return model([inputs])[0]
+
     # Instance seg detectron2 congig
     whole_finger_training_config = {}
     with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
@@ -462,6 +470,14 @@ match num:
     whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
     whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
     MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+
+    whole_finger_seg_model = build_model(whole_finger_seg_cfg)
+    whole_finger_seg_model.eval()
+    DetectionCheckpointer(whole_finger_seg_model).load(whole_finger_seg_cfg.MODEL.WEIGHTS)
+    seg_transform = T.ResizeShortestEdge(
+      [whole_finger_seg_cfg.INPUT.MIN_SIZE_TEST, whole_finger_seg_cfg.INPUT.MIN_SIZE_TEST],
+      whole_finger_seg_cfg.INPUT.MAX_SIZE_TEST
+    )
 
     # keypoint axis detectron2 config
     keypoint_training_config = {}
@@ -482,6 +498,14 @@ match num:
     MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(keypoint_training_config["keypoint_flip_map"])]
     MetadataCatalog.get(merged_name).thing_classes = keypoint_training_config["thing_classes"]
 
+    axis_keypoint_model = build_model(keypoints_cfg)
+    axis_keypoint_model.eval()
+    DetectionCheckpointer(axis_keypoint_model).load(keypoints_cfg.MODEL.WEIGHTS)
+    keypoint_transform = T.ResizeShortestEdge(
+      [keypoints_cfg.INPUT.MIN_SIZE_TEST, keypoints_cfg.INPUT.MIN_SIZE_TEST],
+      keypoints_cfg.INPUT.MAX_SIZE_TEST
+    )
+
     is_depth = len(whole_finger_seg_cfg.MODEL.PIXEL_MEAN) == 4
 
     while True:
@@ -497,19 +521,48 @@ match num:
         color_image = frame["color_image"]
         depth_image = frame["depth_image"]
 
-        seg_predictor = RGBDPredictor(whole_finger_seg_cfg) if is_depth else DefaultPredictor(whole_finger_seg_cfg)
-        keypoint_predictor = RGBDPredictor(keypoints_cfg) if is_depth else DefaultPredictor(keypoints_cfg)
+        # image for visualisation
+        vis_img = color_image.copy()
 
-        seg_outputs = seg_predictor(color_image)
-        kp_outputs = keypoint_predictor(color_image)
+        # segmentation outputs
+        seg_outputs = run_inference(color_image, seg_transform, whole_finger_seg_model)
+        seg_instances = seg_outputs["instances"].to("cpu")
+        seg_boxes = seg_instances.pred_boxes.tensor.numpy()
+        seg_scores = seg_instances.scores.numpy()
+        seg_classes = seg_instances.pred_classes.numpy()
+        seg_masks = seg_instances.pred_masks.numpy() if seg_instances.has("pred_masks") else None
 
-        seg_viz = Visualizer(color_image[:, :, ::-1], metadata=whole_finger_seg_custom_metadata, instance_mode=ColorMode.IMAGE_BW)
-        out = seg_viz.draw_instance_predictions(seg_outputs["instances"].to("cpu"))
+        for i in range(len(seg_instances)):
+          color = tuple(np.random.randint(0, 255, 3).tolist())
 
-        kp_viz = KeypointVisualizer(out.get_image()[:, :, ::-1], metadata=keypoints_custom_metadata, instance_mode=ColorMode.IMAGE_BW)
-        out = kp_viz.draw_instance_predictions(kp_outputs["instances"].to("cpu"), keypoint_training_config["keypoint_names"], keypoint_training_config["keypoint_colors"])
+          # draw mask
+          if seg_masks is not None:
+            mask = seg_masks[i]
+            vis_img[mask] = (0.6 * np.array(color) + 0.4 * vis_img[mask]).astype(np.uint8)
 
-        cv2.imshow(f"camera {serial}", out.get_image()[:, :, ::-1])
+          # draw bbox
+          x1, y1, x2, y2 = seg_boxes[i].astype(int)
+          cv2.rectangle(vis_img, (x1, y1), (x2, y2), color, 2)
+
+          # label with class + score
+          class_names = whole_finger_seg_custom_metadata.thing_classes
+          label = f"{class_names[seg_classes[i]]}: {seg_scores[i]:.2f}"
+          cv2.putText(vis_img, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        
+        # segmentation outputs
+        if serial in ["211422061480", "211422062075"]:
+          keypoint_outputs = run_inference(color_image, keypoint_transform, axis_keypoint_model)
+          keypoint_instances = keypoint_outputs["instances"].to("cpu")
+          keypoint_classes = keypoint_instances.pred_classes.numpy()
+          keypoint_points = keypoint_instances.pred_keypoints.numpy() if keypoint_instances.has("pred_keypoints") else None
+
+          for person_kpts in keypoint_points:     # loop over each detected person
+            for x, y, prob in person_kpts:
+              cv2.circle(vis_img, (int(x), int(y)), 3, (0, 255, 0), -1)
+
+        # show visualised image
+        cv2.imshow(f"camera {serial}", vis_img)
+
   case 3:
     # Instance seg detectron2 congig
     whole_finger_seg_config = get_cfg()
@@ -1386,7 +1439,7 @@ match num:
     class_names = metadata.thing_classes
 
     capture_pcds = {}
-    voxel_size=0.5
+    voxel_size=1
     frames = realsense_camera.get_frames()
     count = 0
     for serial, frame_obj in frames.items():
@@ -1567,7 +1620,7 @@ match num:
       model_axis = []
       origin = [0, 0, 0]
       color_count = 0
-      models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
+      models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10)
       for colorstr, color_meshs in models.items():
         for partstr, part in color_meshs.items():
           mesh, path = part

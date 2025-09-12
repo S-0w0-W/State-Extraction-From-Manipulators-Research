@@ -88,7 +88,6 @@ class RealSenseCameraData:
       color_profile = profile.get_stream(rs.stream.color)
       color_video_profile = color_profile.as_video_stream_profile()
       color_intrinsics = color_video_profile.get_intrinsics()
-      print(color_intrinsics.coeffs)
 
       camera_matrix = camera_matrix = np.array([
         [color_intrinsics.fx, 0, color_intrinsics.ppx],
@@ -100,10 +99,6 @@ class RealSenseCameraData:
 
       device[self.CAMERA_MATRIX_KEY] = camera_matrix
       device[self.DISTORTION_COEFFS_KEY] = dist_coeffs
-      
-      print("Color Intrinsics:", color_intrinsics)
-      print("Color Intrinsics:", camera_matrix)
-
   
   def stop_all_pipelines(self):
     for serial, device in self.devices.items():

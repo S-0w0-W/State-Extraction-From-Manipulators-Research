@@ -2,7 +2,7 @@ import torch, detectron2, numpy as np, os, json, cv2, random, sys, time
 import open3d as o3d
 from cares_lib.vision.STagDetector import STagDetector
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 import utils.pixel_to_world as p2w
 import utils.helper as helpers
@@ -98,31 +98,23 @@ def getInstanceSegmentedPointCloud(
       outputs = None
 
       while (len(detected_masks) < 3):
-        print((len(detected_masks)))
-        start_time = time.time()
         all_frames = realsense_obj.get_frames()
-        end_time = time.time()
-        duration = end_time - start_time
-        print(f"get_frames execution time: {duration}")
         color_image = all_frames[serial]["color_image"]
         depth_image = all_frames[serial]["depth_image"]
-        if bilat_smoothing:
-          depth_float_bilat_smoothing = depth_image.astype(np.float32)
-          depth_image = cv2.bilateralFilter(depth_float_bilat_smoothing, d=15, sigmaColor=5, sigmaSpace=80)
-        if median_filter:
-          depth_float_median_filter = depth_image.astype(np.float32)
-          depth_image = cv2.medianBlur(depth_float_median_filter, 5)
-        
-        start_time = time.time()
+
         outputs = run_inference(color_image)
-        end_time = time.time()
-        duration = end_time - start_time
-        print(f"run_inference execution time: {duration}")
         instances = outputs["instances"].to("cpu")
         boxes = instances.pred_boxes.tensor.numpy()
         scores = instances.scores.numpy()
         detected_classes = instances.pred_classes.numpy()
         detected_masks = instances.pred_masks.numpy() if instances.has("pred_masks") else None
+
+      if bilat_smoothing:
+        depth_float_bilat_smoothing = depth_image.astype(np.float32)
+        depth_image = cv2.bilateralFilter(depth_float_bilat_smoothing, d=15, sigmaColor=5, sigmaSpace=80)
+      if median_filter:
+        depth_float_median_filter = depth_image.astype(np.float32)
+        depth_image = cv2.medianBlur(depth_float_median_filter, 5)
 
       masks_data["masks"] = detected_masks
       masks_data["classes"] = detected_classes
@@ -171,6 +163,141 @@ def getInstanceSegmentedPointCloud(
 
   return xyz_points, rgb_colors, device_bitmasks
 
+def getInstanceSegmentedPointCloud2(
+  realsense_obj,
+  device_transforms,
+  detectron2_config,
+  dataset_name,
+  num_views:int = 1,
+  alignment_correction_transforms:dict = None,
+  bilat_smoothing: bool = False,
+  median_filter: bool = False
+):
+  whole_finger_seg_model = build_model(detectron2_config)
+  whole_finger_seg_model.eval()
+  DetectionCheckpointer(whole_finger_seg_model).load(detectron2_config.MODEL.WEIGHTS)
+  metadata = MetadataCatalog.get(dataset_name)
+  class_names = metadata.thing_classes
+  
+  inference_transform = T.ResizeShortestEdge(
+    [detectron2_config.INPUT.MIN_SIZE_TEST, detectron2_config.INPUT.MIN_SIZE_TEST],
+    detectron2_config.INPUT.MAX_SIZE_TEST
+  )
+  def run_inference(image):
+    height, width = image.shape[:2]
+    image = inference_transform.get_transform(image).apply_image(image)
+    image = image.astype("float32").transpose(2, 0, 1)
+    inputs = {"image": torch.as_tensor(image).cuda(), "height": height, "width": width}
+    with torch.no_grad():
+      return whole_finger_seg_model([inputs])[0]
+
+  def process_device(serial):
+    masks_data = {}
+    detected_masks = []
+    detected_classes = []
+    depth_image = np.empty(1)
+    outputs = None
+
+    # print(f"cam {serial}")
+    # while len(detected_masks) < 3:
+    all_frames = realsense_obj.get_frames()
+    color_image = all_frames[serial]["color_image"]
+    depth_image = all_frames[serial]["depth_image"]
+
+    outputs = run_inference(color_image)
+    instances = outputs["instances"].to("cpu")
+    boxes = instances.pred_boxes.tensor.numpy()
+    scores = instances.scores.numpy()
+    detected_classes = instances.pred_classes.numpy()
+    detected_masks = (
+      instances.pred_masks.numpy() if instances.has("pred_masks") else None
+    )
+
+    if bilat_smoothing:
+      depth_float = depth_image.astype(np.float32)
+      depth_image = cv2.bilateralFilter(depth_float, d=15, sigmaColor=5, sigmaSpace=80)
+    if median_filter:
+      depth_float = depth_image.astype(np.float32)
+      depth_image = cv2.medianBlur(depth_float, 5)
+
+    masks_data["masks"] = detected_masks
+    masks_data["classes"] = detected_classes
+    masks_data["color_image"] = color_image
+    masks_data["depth_image"] = depth_image
+    return serial, masks_data
+  
+  def process_mask(serial, masks_obj, mask, class_id):
+    color = class_names[class_id]
+    x, y = np.where(mask)
+    coords = np.column_stack((y, x))
+
+    depth = masks_obj["depth_image"][mask != 0]
+
+    rvec, tvec = device_transforms[serial]
+    world_coords_seg = p2w.pixel_to_world(
+      coords, depth,
+      realsense_obj.devices[serial][realsense_obj.CAMERA_MATRIX_KEY],
+      rvec, tvec
+    )
+
+    if alignment_correction_transforms and serial in alignment_correction_transforms:
+      transform = alignment_correction_transforms[serial]
+      R = transform[:3, :3]  # rotation
+      t = transform[:3, 3]   # translation
+      world_coords_seg = world_coords_seg @ R.T + t
+
+    rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
+    xyzrgb = np.column_stack((world_coords_seg, rgb))
+
+    return color, mask, xyzrgb
+
+  view_count = 0
+  filtered_xyzrgb = []
+  while view_count < num_views:
+    start_time = time.time() 
+    device_masks = {}
+    with ThreadPoolExecutor() as executor:
+      futures = [executor.submit(process_device, serial) for serial in realsense_obj.devices.keys()]
+      for future in as_completed(futures):
+        serial, masks_data = future.result()
+        device_masks[serial] = masks_data
+    end_time = time.time()
+    print(f"total threaded seg inference: {end_time - start_time}")
+
+    device_bitmasks = {}
+    # total_mask_start_time = time.time() 
+    for serial, masks_obj in device_masks.items():
+      color_bitmasks = defaultdict(list)
+      futures = []
+      # start_time = time.time() 
+      with ThreadPoolExecutor() as executor:
+        for mask, class_id in zip(masks_obj["masks"], masks_obj["classes"]):
+          futures.append(executor.submit(process_mask, serial, masks_obj, mask, class_id))
+
+        for future in futures:
+          color, mask, xyzrgb = future.result()
+          color_bitmasks[color].append(mask)
+          filtered_xyzrgb.append(xyzrgb)
+      # end_time = time.time()
+      # print(f"{serial} mask process duration: {end_time - start_time}")
+
+      device_bitmasks[serial] = {
+        cls: np.bitwise_or.reduce(masks, axis=0)
+        for cls, masks in color_bitmasks.items()
+      }
+    # end_time = time.time()
+    # print(f"total mask process duration: {end_time - total_mask_start_time}")
+
+    view_count += 1
+    print(f"capture {view_count}")
+
+  filtered_xyzrgb = np.vstack(filtered_xyzrgb)
+  filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb, [280, 350, 0])
+
+  xyz_points, rgb_colors = np.split(filtered_xyzrgb, [3], axis=1)
+
+  return xyz_points, rgb_colors, device_bitmasks
+
 def makeCharucoGridPointCloud(charuco_obj, grid_resolution):
   grid_xyz = np.empty((0, 3), dtype=np.float32)
   grid_rgb = np.empty((0, 3), dtype=np.float32)
@@ -195,15 +322,35 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, a
   camera_matrix = realsense_obj.devices[cam_serial][realsense_obj.CAMERA_MATRIX_KEY]
   rvec, tvec = device_trans[cam_serial]
 
-  predictor = DefaultPredictor(cfg)
-  outputs = predictor(color_image)
+  model = build_model(cfg)
+  model.eval()
+  DetectionCheckpointer(model).load(cfg.MODEL.WEIGHTS)
+  
+  inference_transform = T.ResizeShortestEdge(
+    [cfg.INPUT.MIN_SIZE_TEST, cfg.INPUT.MIN_SIZE_TEST],
+    cfg.INPUT.MAX_SIZE_TEST
+  )
+  def run_inference(image):
+    height, width = image.shape[:2]
+    image = inference_transform.get_transform(image).apply_image(image)
+    image = image.astype("float32").transpose(2, 0, 1)
+    inputs = {"image": torch.as_tensor(image).cuda(), "height": height, "width": width}
+    with torch.no_grad():
+      return model([inputs])[0]
+  
+  start_time = time.time()
+  outputs = run_inference(color_image)
 
   # Instances object
-  instances = outputs["instances"]
+  instances = outputs["instances"].to("cpu")
   num_instances = len(instances)
   if num_instances <= 0: return 0
-  pred_classes = instances.pred_classes.cpu().numpy()     # class IDs
-  pred_keypoints = instances.pred_keypoints.cpu().numpy() # shape: (N, K, 3)
+  pred_classes = instances.pred_classes.numpy()
+  pred_keypoints = instances.pred_keypoints.numpy() if instances.has("pred_keypoints") else None
+
+  end_time = time.time()
+  duration = end_time - start_time
+  print(f"run_inference execution time: {duration}")
 
   # Metadata
   metadata = MetadataCatalog.get(dataset_name)
@@ -309,7 +456,7 @@ def getDevicePointclouds(realsense_obj, device_transforms):
   return device_pcds
 
 def getDeviceAlignmentTransformation(device_pcds, with_color_icp:bool = False) -> dict:
-  voxel_size=0.5
+  voxel_size=0.01
   count = 0
   transforms = defaultdict()
   target_pcd = None
@@ -330,6 +477,7 @@ def getDeviceAlignmentTransformation(device_pcds, with_color_icp:bool = False) -
     transformed_source_pcd = copy.deepcopy(source_pcd)
     transformed_source_pcd.transform(icp_res.transformation)
     cumulative_target += transformed_source_pcd
+    cumulative_target = cumulative_target.voxel_down_sample(voxel_size)
 
     cumulative_target_with_normals = copy.deepcopy(cumulative_target_with_color_icp)
     cumulative_target_with_normals.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
@@ -409,20 +557,28 @@ def main():
   device_pcds = getDevicePointclouds(realsense_obj, device_transforms)
   # get alignment correction transform for the specific devices
   device_alignment_transforms = getDeviceAlignmentTransformation(device_pcds)
-  # print(device_alignment_transforms)zz
 
+  # pre rotate certain fingers
+  models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, True, True)
+  origin = [0, 0, 0]
+  for model_obj in models:
+    model = model_obj['model']
+    color, part = model_obj['path']
+    if color in ['blue', 'yellow']:
+      R = model.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+      model.rotate(R, center=origin)
   print("start")
 
   # get accumulated pointcloud from all devices
   # get segmentation detected masks for each device
   total_start_time = time.time()
   start_time = time.time()
-  xyz, rgb, device_masks = getInstanceSegmentedPointCloud(
+  xyz, rgb, device_masks = getInstanceSegmentedPointCloud2(
     realsense_obj,
     device_transforms,
     whole_finger_seg_cfg,
     seg_merged_name,
-    3,
+    2,
     device_alignment_transforms,
     True,
   )
@@ -452,94 +608,60 @@ def main():
 
       num_detected = 0
       for serial, frame in all_frames.items():
-        if serial not in ["211422061480", "211422062075"]: continue
+        valid_mask_colors = []
+        match serial:
+          case '211422061480':
+            valid_mask_colors = ['blue', 'gray']
+          case '211422062075':
+            valid_mask_colors = ['yellow', 'red']
+          case _:
+            continue
         part_list, num_detected = getJointAxisKeypoints(keypoints_cfg, frame, keypoint_merged_name, realsense_obj, serial, training_config["axis_dimensions"], device_transforms)
-
         # filter parts into their respective colors/segmentation classes
         for part in part_list:
           for color, mask in device_masks[serial].items():
             keypoint_x, keypoint_y = part['center_pixel_coord'][0], part['center_pixel_coord'][1]
-            if helpers.has_overlap(mask, keypoint_x, keypoint_y, 10):
+            if helpers.has_overlap(mask, keypoint_x, keypoint_y, 10) and (color.lower() in valid_mask_colors):
               finger_axis[color.lower()][part["name"]].append(part)
     end_time = time.time()
     execution_time = end_time - start_time
     print(f"getJointAxisKeypoints loop execution time: {execution_time}")
 
-    # for color, parts in finger_axis.items():
-    #   print(f"{color}:")
-    #   for part_name, part in parts.items():
-    #     print(f"    {part_name}")
+    # for color_name, color_parts in finger_axis.items():
+    #   print(f"{color_name}")
+    #   for part_name, part in color_parts.items():
+    #     print(f"  {part_name}")
 
-    unaligned_models = []
     aligned_models = []
-    axis_points = []
-    axis_point_colours = []
-    model_axis = []
-    origin = [0, 0, 0]
-    color_count = 0
     start_time = time.time()
-    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10)
+
+    pairs = []
+    for model_obj in models:
+      color, part = model_obj['path']
+      if not (finger_axis[color] and finger_axis[color][part]): continue
+      center_point = finger_axis[color][part][0]['keypoints']['center'][0]
+      if color in ["blue", "gray"]:
+        center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
+      else:
+        center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
+      icp_pair = (model_obj['model'], pcd, False, center_point)
+      pairs.append(icp_pair)
+    
+    start_time = time.time()
+    with ThreadPoolExecutor() as executor:
+      threaded_icp_res = list(executor.map(lambda args: alignment.align_model_to_pointcloud_icp(*args), pairs))
     end_time = time.time()
-    execution_time = end_time - start_time
-    print(f"GetFingerModelsFromDir execution time: {execution_time}")
-
-    start_time = time.time()
-    for colorstr, color_meshs in models.items():
-      for partstr, part in color_meshs.items():
-        mesh = part
-        transform = np.eye(4)
-        match colorstr:
-          case 'blue':
-            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
-            mesh.rotate(R, center=origin)
-          case 'yellow':
-            R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
-            mesh.rotate(R, center=origin)
-        if not (finger_axis[colorstr] and finger_axis[colorstr][partstr]): continue
-        real_world_coord = finger_axis[colorstr][partstr][0]['keypoints']['center'][0]
-        unaligned_models.append(mesh)
-
-        for keypoint_name in training_config["keypoint_names"]:
-          axis_points.append(finger_axis[colorstr][partstr][0]['keypoints'][keypoint_name][0])
-          axis_point_colours.append(training_config["keypoint_colors"][keypoint_name])
-
-        # print(f"{colorstr} {partstr} reprojection error: {finger_axis[colorstr][partstr][0]['pnp_reprojection_err']}")
-
-        # translate
-        real_world_coord = np.array(real_world_coord)
-        current_center = mesh.get_center()
-        translation = real_world_coord - current_center
-        mesh.translate(translation)
-        transform = None
-        if colorstr == "blue" or colorstr == "gray":
-          mesh.translate((15, 15, 0))
-        else:
-          mesh.translate((-15, -15, 0))
-
-        transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
-
-        aligned_model = copy.deepcopy(mesh)
-        for transform in transformations:
-          aligned_model = aligned_model.transform(transform)
-        aligned_model.paint_uniform_color([1, 0, 0])
-        aligned_models.append(aligned_model)
-        print(f"{colorstr} {partstr} done")
+    duration = end_time - start_time
+    print(f"threaded icp duration: {duration}")
     
     end_time = time.time()
-    execution_time = end_time - start_time
-    print(f"icp transforms execution time: {execution_time}")
     
     execution_time = end_time - total_start_time
     print(f"total transform finding time: {execution_time}")
 
-    axis_pcd = o3d.geometry.PointCloud()
-    axis_pcd.points = o3d.utility.Vector3dVector(np.vstack(axis_points))
-    axis_pcd.colors = o3d.utility.Vector3dVector(np.vstack(axis_point_colours))
-
-    # grid_pcd = makeCharucoGridPointCloud(charuco_obj, 50)
-
+    transforms, aligned_models = zip(*threaded_icp_res)
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
-    all_items = aligned_models + [pcd, axis]
+    all_items = list(aligned_models) + [pcd, axis]
     o3d.visualization.draw_geometries(all_items)
 
   realsense_obj.stop_all_pipelines()
