@@ -1,99 +1,7 @@
 from transformers import Sam2VideoModel, Sam2VideoProcessor, Sam2Processor, Sam2Model
-import torch, cv2, numpy as np, json, os, math
+import torch, cv2, numpy as np, json, os, math, copy
 from skimage.morphology import medial_axis
-torch.cuda.empty_cache()  # releases unneeded memory
-
-SAVE_TENSOR_RES_PATH = "/home/anyone/Documents/masters/tenticle/tentacle_mask"
-
-def overlay_mask(image, mask, color=(0, 255, 0), alpha=0.5):
-  """Overlay a binary mask on an image with transparency."""
-  overlay = image.copy()
-
-  # Create a 3-channel version of mask
-  mask_3c = np.stack([mask]*3, axis=-1).astype(np.uint8)
-
-  # Color layer
-  color_layer = np.zeros_like(image)
-  color_layer[:] = color
-
-  # Apply color where mask==1
-  overlay = np.where(mask_3c == 1, color_layer, image)
-
-  # Blend
-  output = cv2.addWeighted(image, 1 - alpha, overlay, alpha, 0)
-  return output
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model = Sam2VideoModel.from_pretrained("facebook/sam2.1-hiera-large").to(device, dtype=torch.bfloat16)
-processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-large")
-
-
 from transformers.video_utils import load_video
-# video_url = "https://huggingface.co/datasets/hf-internal-testing/sam2-fixtures/resolve/main/bedroom.mp4"
-video_url = "/home/anyone/Documents/masters/tenticle/videos/segment_training/211222063916.mp4"
-video_frames, _ = load_video(video_url)
-video_frames = video_frames[::5]
-print(video_frames.shape)
-
-# Initialize video inference session
-inference_session = processor.init_video_session(
-  video=video_frames,
-  inference_device=device,
-  dtype=torch.bfloat16,
-)
-
-# Add click on first frame to select object
-frame_idx = 0
-ann_obj_id = 1
-input_boxes = [
-  [525, 133, 724, 553],   # object 1
-]
-labels = [1]
-
-processor.add_inputs_to_inference_session(
-  inference_session=inference_session,
-  frame_idx=frame_idx,
-  obj_ids=labels,
-  input_boxes=[input_boxes]  # <- IMPORTANT nesting
-)
-
-with torch.no_grad():
-  outputs = model(
-    inference_session=inference_session,
-    frame_idx=frame_idx,
-  )
-
-video_res_masks = processor.post_process_masks(
-  [outputs.pred_masks],
-  original_sizes=[[inference_session.video_height, inference_session.video_width]],
-  binarize=False,
-)[0]
-
-tracked_masks = {}
-for out in model.propagate_in_video_iterator(inference_session):
-  masks = processor.post_process_masks(
-    [out.pred_masks],
-    original_sizes=[[inference_session.video_height, inference_session.video_width]],
-    binarize=False,
-  )[0]
-
-  mask = masks.to(dtype=torch.float32)
-  # Now safe to convert to numpy
-  mask = mask.cpu().numpy()
-  # Make binary if needed
-  mask = (mask > 0.5).astype(np.uint8)
-  tracked_masks[out.frame_idx] = mask[0][0]
-
-for key, value in tracked_masks.items():
-  frame1_img = video_frames[key].copy()
-  
-  overlayed = overlay_mask(frame1_img, value, color=(0, 0, 255), alpha=0.4)
-
-  skeleton, distance = medial_axis(value, return_distance=True)
-  
-  overlayed[skeleton] = [255, 0, 0]
-  cv2.imshow("mask frame", overlayed)
-  cv2.waitKey(0)
 
 def coco_to_sam2_boxes(coco_data_path):
   """
@@ -138,3 +46,82 @@ def coco_to_sam2_boxes(coco_data_path):
     input_boxes.append(image_id_to_boxes[img_id])
 
   return image_files, input_boxes
+
+def main():
+  SERIAL = '211222063916'
+  VIDEO_PATH = f"/home/anyone/Documents/masters/tenticle/videos/segment_training/{SERIAL}.mp4"
+  SAVE_TENSOR_RES_PATH = f"/home/anyone/Documents/masters/tenticle/tentacle_mask_res"
+  os.makedirs(SAVE_TENSOR_RES_PATH, exist_ok=True)
+  # save result every n frames
+  CHUNK_SIZE = 100
+
+  file_path = f"{SAVE_TENSOR_RES_PATH}/{SERIAL}.pt"
+  if os.path.exists(file_path):
+    tracked_masks = torch.load(file_path, map_location="cpu")
+  else:
+    tracked_masks = {}
+
+  # init sam2 video
+  device = "cuda" if torch.cuda.is_available() else "cpu"
+  model = Sam2VideoModel.from_pretrained("facebook/sam2.1-hiera-large").to(device, dtype=torch.bfloat16)
+  processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-large")
+  all_video_frames, _ = load_video(VIDEO_PATH)[::5]
+  first_frame = all_video_frames[0]
+
+  # get only unprocessed frames in save interval
+  processed_frames = tracked_masks.keys()
+  print(f"processed {len(processed_frames)}/{len(all_video_frames)} frames")
+  curr_start_index = len(processed_frames) + 1
+  curr_end_index = curr_start_index + CHUNK_SIZE - 1
+  video_frames = np.concatenate(([first_frame], all_video_frames[curr_start_index:curr_end_index]), axis=0)
+
+  # init
+  inference_session = processor.init_video_session(
+    video=video_frames,
+    inference_device=device,
+    dtype=torch.bfloat16,
+  )
+
+  # do first-frame box input
+  input_boxes = [
+    [525, 133, 724, 553],   # object 1
+  ]
+  processor.add_inputs_to_inference_session(
+    inference_session=inference_session,
+    frame_idx=0,
+    obj_ids=[1],
+    input_boxes=[input_boxes],
+  )
+
+  with torch.no_grad():
+    outputs = model(inference_session=inference_session, frame_idx=0)
+
+  video_res_masks = processor.post_process_masks(
+    [outputs.pred_masks],
+    original_sizes=[[inference_session.video_height, inference_session.video_width]],
+    binarize=False,
+  )[0]
+
+  # propagate
+  for out in model.propagate_in_video_iterator(inference_session):
+    local_idx = out.frame_idx       # starts from 0
+
+    if local_idx == 0:
+      continue                     # skip annotated frame
+
+    global_idx = curr_start_index + local_idx - 1
+
+    # postprocess
+    mask = processor.post_process_masks(
+      [out.pred_masks],
+      original_sizes=[[inference_session.video_height, inference_session.video_width]],
+      binarize=False,
+    )[0].to(torch.float32).cpu()
+
+    tracked_masks[global_idx] = mask
+
+  torch.save(tracked_masks, file_path)
+
+if __name__ == "__main__":
+  torch.cuda.empty_cache()  # releases unneeded memory
+  main()
