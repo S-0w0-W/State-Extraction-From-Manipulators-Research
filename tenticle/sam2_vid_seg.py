@@ -1,7 +1,10 @@
 from transformers import Sam2VideoModel, Sam2VideoProcessor, Sam2Processor, Sam2Model
-import torch, cv2, numpy as np, json, os, math, copy
+import torch, cv2, numpy as np, json, os, math, copy, sys
 from skimage.morphology import medial_axis
 from transformers.video_utils import load_video
+
+sys.path.insert(0, '/home/anyone/Documents/masters')
+from Sam2VidSeg import Sam2VideoSeg
 
 def coco_to_sam2_boxes(coco_data_path):
   """
@@ -65,7 +68,7 @@ def main():
   device = "cuda" if torch.cuda.is_available() else "cpu"
   model = Sam2VideoModel.from_pretrained("facebook/sam2.1-hiera-large").to(device, dtype=torch.bfloat16)
   processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-large")
-  all_video_frames, _ = load_video(VIDEO_PATH)[::5]
+  all_video_frames, _ = load_video(VIDEO_PATH)
   first_frame = all_video_frames[0]
 
   # get only unprocessed frames in save interval
@@ -122,6 +125,32 @@ def main():
 
   torch.save(tracked_masks, file_path)
 
+def test():
+  # SERIAL = '211422062075'
+  SERIAL = '211222063916'
+  VIDEO_PATH = f"/home/anyone/Documents/masters/tenticle/videos/segment_training/{SERIAL}.mp4"
+  SAVE_TENSOR_RES_PATH = f"/home/anyone/Documents/masters/tenticle/tentacle_mask_res/{SERIAL}"
+  os.makedirs(SAVE_TENSOR_RES_PATH, exist_ok=True)
+
+  video, _ = load_video(VIDEO_PATH)
+  video = video[::5]
+
+  cv2.imshow(f"mask frame", video[0])
+  cv2.waitKey(0)
+  # [[525, 133, 724, 553]]
+
+
+  sam2_obj = Sam2VideoSeg(
+    video,
+    SAVE_TENSOR_RES_PATH,
+    [[525, 133, 724, 553]], # top
+    # [[531, 98, 770, 581]], # side
+  )
+
+  sam2_obj.initialize()
+  sam2_obj.propagate_through_video()
+
 if __name__ == "__main__":
   torch.cuda.empty_cache()  # releases unneeded memory
-  main()
+  # main()
+  test()
