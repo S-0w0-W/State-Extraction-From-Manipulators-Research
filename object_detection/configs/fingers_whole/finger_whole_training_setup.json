@@ -17,5 +17,6 @@
       "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train/_annotations.coco.json",
       "images_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train"
     }
-  ]
+  ],
+  "finger_colors": ["Blue", "Gray", "Red", "Yellow"]
 }
