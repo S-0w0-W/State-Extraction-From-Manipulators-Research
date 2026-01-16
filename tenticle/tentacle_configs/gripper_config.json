@@ -2,7 +2,7 @@
 {
     "gripper_type": 0,
     "gripper_id": 0,
-    "device_name": "/dev/ttyUSB0",
+    "device_name": "/dev/ttyUSB1",
     "baudrate": 1000000,
     "servo_type":  "XL430-W250-T",
     "action_type": "position",
@@ -14,10 +14,11 @@
     "velocity_max": 100,
 
     "num_motors": 3,
-    "min_values": [-1400, -1400, -1800],
-    "max_values": [2100, 2100, 1700],
+    "min_max_range": 3300,
+    "min_values": [345, 489, 194],
+    "max_values": [3345, 3489, 3194],
 
-    "home_sequence": [[2000, 2000, 1600]],
+    "home_sequence": [[3245, 3389, 3094]],
     
     "touch": false,
     "touch_port": "/dev/ttyACM0",
