@@ -4,7 +4,7 @@ from object_detection.ik_finger import find_joints, forward_kinematics, forward_
 from math import sin, cos, pi
 from functools import reduce
 import random, json, os
-from FourFingerJointsTransform import FourFingerJointsTransform
+from claud_FourFingerJointsTransform import FourFingerJointsTransform
 import object_detection.utils.helper as helpers
 import object_detection.utils.alignment as alignment
 import time, numpy as np, open3d as o3d
@@ -27,7 +27,7 @@ FINGER_SEG_MODELS_PATH = "/home/anyone/Documents/masters/object_detection/3d_mod
 SIM_EUCLIDEAN_DIST_JSON_KEY = "simulation"
 DETECTION_EUCLIDEAN_DIST_JSON_KEY = "detected"
 
-EUCLIDEAN_DIST_PATH = "/home/anyone/Documents/masters/object_detection/euclidean_dist_data.json"
+EUCLIDEAN_DIST_PATH = "/home/anyone/Documents/masters/object_detection/euclidean_dist_data4.json"
 
 # ---------- lengths (mm) ----------
 L_val = 43.5
@@ -390,9 +390,10 @@ if __name__ == "__main__":
     saved_euc_dists = []
   print(saved_euc_dists)
 
+  num_iteration = 100
   try:
-    for iteration in range(50):
-      print(f"\n=== Iteration {iteration + 1}/50 ===")
+    for iteration in range(num_iteration):
+      print(f"\n=== Iteration {iteration + 1}/{num_iteration} ===")
       
       # Generate and apply random angles
       all_fingers_angles = []

@@ -1,9 +1,7 @@
 import torch, numpy as np, json, cv2, sys, time
 import open3d as o3d
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
-import threading
 
 from detectron2 import model_zoo
 from detectron2.config import get_cfg
@@ -51,16 +49,16 @@ class FourFingerJointsTransform():
     self.device_pcds = None
     self.alignment_transforms = None
     self.models = None
-    
-    # Thread safety
-    self.camera_lock = threading.Lock()
-    self.inference_lock = threading.Lock()  # For CUDA operations
 
   def init_cameras(self):
+    print("Initializing cameras...")
     self.realsense = RS()
     self.realsense.start_all_pipelines()
+    print(f"Started {len(self.realsense.devices)} camera pipelines")
     self.charuco = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
-    self.transforms = GetAvgDeviceRvecTvecs(self.realsense, self.charuco, self.camera_lock)
+    print("Calculating camera transforms...")
+    self.transforms = GetAvgDeviceRvecTvecs(self.realsense, self.charuco)
+    print("Camera initialization complete")
 
   def init_segmentation(self):
     dataset_names = [d["name"] for d in self.finger_seg_config_file["datasets"]]
@@ -96,7 +94,7 @@ class FourFingerJointsTransform():
     self.keypoint_merged_name = keypoint_merged_name
 
   def init_pointclouds(self):
-    self.device_pcds = getDevicePointclouds(self.realsense, self.transforms, self.camera_lock)
+    self.device_pcds = getDevicePointclouds(self.realsense, self.transforms)
     self.alignment_transforms = getDeviceAlignmentTransformation(self.device_pcds)
 
   def init_models(self):
@@ -123,16 +121,14 @@ class FourFingerJointsTransform():
     start_time = time.time()
     
     # Get accumulated pointcloud from all devices
-    xyz, rgb, device_masks = getInstanceSegmentedPointCloud2(
+    xyz, rgb, device_masks = getInstanceSegmentedPointCloud(
       self.realsense,
       self.transforms,
       self.seg_cfg,
       self.seg_merged_name,
-      2,  # num_views = 1 to avoid hanging
+      2,  # num_views = 1
       self.alignment_transforms,
-      True,
-      self.camera_lock,
-      self.inference_lock
+      True
     )
 
     # Create pointcloud obj for visualising with open3d 
@@ -149,16 +145,15 @@ class FourFingerJointsTransform():
     finger_axis = defaultdict(lambda: defaultdict(list))
 
     # Get all 6 expected segments with timeout protection
-    num_detected = 0
+    found_count = 0
     max_attempts = 10  # Prevent infinite loop
     attempt = 0
     
-    while num_detected < 6 and attempt < max_attempts:
+    while found_count < 6 and attempt < max_attempts:
       attempt += 1
-      with self.camera_lock:
-        all_frames = self.realsense.get_frames()
+      all_frames = self.realsense.get_frames()
 
-      num_detected = 0
+      found_count = 0
       for serial, frame in all_frames.items():
         valid_mask_colors = []
 
@@ -177,59 +172,66 @@ class FourFingerJointsTransform():
           self.realsense,
           serial,
           self.finger_keypoint_config_file["axis_dimensions"],
-          self.transforms,
-          self.inference_lock
+          self.transforms
         )
-        num_detected += detected
         
         # Filter parts into their respective colors/segmentation classes
         for part in part_list:
           for color, mask in device_masks[serial].items():
             keypoint_x, keypoint_y = part['center_pixel_coord'][0], part['center_pixel_coord'][1]
-            if helpers.has_overlap(mask, keypoint_x, keypoint_y, 10) and (color.lower() in valid_mask_colors):
+            if helpers.has_overlap(mask, keypoint_x, keypoint_y, 5) and (color.lower() in valid_mask_colors):
               finger_axis[color.lower()][part["name"]].append(part)
+              found_count += 1
+              print(f"FOUND_COUNT: {found_count}")
     
-    if num_detected < 6:
-      print(f"Warning: Only detected {num_detected}/6 segments after {attempt} attempts")
+    if found_count < 6:
+      print(f"Warning: Only found {found_count}/6 segments after {attempt} attempts")
 
-    # Prepare ICP pairs
-    pairs = []
+    # Prepare ICP pairs and process sequentially
+    aligned_models = []
+    transforms_list = []
+    joint_path_list = []
+    
     for model_obj in self.models:
       color, part = model_obj['path']
       if not (finger_axis[color] and finger_axis[color][part]): 
+        print(f"Skipping {color}/{part} - not detected in keypoints")
         continue
       center_point = finger_axis[color][part][0]['keypoints']['center'][0]
       if color in ["blue", "gray"]:
         center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
       else:
         center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
-      icp_pair = (model_obj['model'], pcd, model_obj['path'], center_point)
-      pairs.append(icp_pair)
-
-    # Use process pool for CPU-bound ICP operations
-    transforms_list = []
-    aligned_models_list = []
-    joint_path_list = []
-    
-    # Sequential execution to avoid Open3D threading issues
-    for pair in pairs:
-      transform, aligned_model, path = alignment.joint_icp_alignment(*pair)
-      transforms_list.append(transform)
-      aligned_models_list.append(aligned_model)
+      
+      # Process ICP sequentially - use deep copy of model to avoid mutation
+      import copy
+      model_copy = copy.deepcopy(model_obj['model'])
+      
+      transform, aligned_model, path = alignment.joint_icp_alignment(
+        model_copy, pcd, model_obj['path'], center_point
+      )
+      transforms_list.append(copy.deepcopy(transform))
+      aligned_models.append(aligned_model)
       joint_path_list.append(path)
 
     end_time = time.time()
     duration = end_time - start_time
-    print(f"capture + align duration: {duration}")
+    print(f"capture + align duration: {duration:.2f}s")
+    print(f"Successfully aligned {len(transforms_list)} finger segments")
 
-    return transforms_list, aligned_models_list, joint_path_list, pcd
+    return transforms_list, aligned_models, pcd, joint_path_list
 
 
-def GetAvgDeviceRvecTvecs(realsense_obj, charuco_obj, camera_lock, num_avg: int = 10):
+def GetAvgDeviceRvecTvecs(realsense_obj, charuco_obj, num_avg: int = 10):
   device_transforms = {}
-  for _ in range(num_avg):
-    with camera_lock:
-      frames = realsense_obj.get_frames()
+  print(f"Averaging transforms over {num_avg} samples...")
+  for i in range(num_avg):
+    if i % 2 == 0:
+      print(f"  Sample {i+1}/{num_avg}")
+    
+    # Add small delay between captures to avoid camera conflicts
+    time.sleep(0.05)
+    frames = realsense_obj.get_frames()
     
     for serial, frame_obj in frames.items():
       color_image = frame_obj["color_image"]
@@ -254,11 +256,12 @@ def GetAvgDeviceRvecTvecs(realsense_obj, charuco_obj, camera_lock, num_avg: int 
     rvec_avg = helpers.average_rvecs(data["rvec_accum"])
     tvec_avg = np.mean(np.stack(data["tvec_accum"], axis=0), axis=0)
     device_transforms[serial] = (rvec_avg, tvec_avg)
-
+  
+  print("Transform averaging complete")
   return device_transforms
 
 
-def getInstanceSegmentedPointCloud2(
+def getInstanceSegmentedPointCloud(
   realsense_obj,
   device_transforms,
   detectron2_config,
@@ -266,8 +269,6 @@ def getInstanceSegmentedPointCloud2(
   num_views: int = 1,
   alignment_correction_transforms: dict = None,
   bilat_smoothing: bool = False,
-  camera_lock = None,
-  inference_lock = None,
   median_filter: bool = False
 ):
   # Build model ONCE outside the loop
@@ -287,64 +288,8 @@ def getInstanceSegmentedPointCloud2(
     image = inference_transform.get_transform(image).apply_image(image)
     image = image.astype("float32").transpose(2, 0, 1)
     inputs = {"image": torch.as_tensor(image).cuda(), "height": height, "width": width}
-    
-    # Use lock for CUDA operations
-    if inference_lock:
-      with inference_lock:
-        with torch.no_grad():
-          return whole_finger_seg_model([inputs])[0]
-    else:
-      with torch.no_grad():
-        return whole_finger_seg_model([inputs])[0]
-
-  def process_device(serial, all_frames):
-    masks_data = {}
-    
-    color_image = all_frames[serial]["color_image"]
-    depth_image = all_frames[serial]["depth_image"]
-
-    outputs = run_inference(color_image)
-    instances = outputs["instances"].to("cpu")
-    detected_classes = instances.pred_classes.numpy()
-    detected_masks = instances.pred_masks.numpy() if instances.has("pred_masks") else None
-
-    if bilat_smoothing:
-      depth_float = depth_image.astype(np.float32)
-      depth_image = cv2.bilateralFilter(depth_float, d=15, sigmaColor=5, sigmaSpace=80)
-    if median_filter:
-      depth_float = depth_image.astype(np.float32)
-      depth_image = cv2.medianBlur(depth_float, 5)
-
-    masks_data["masks"] = detected_masks
-    masks_data["classes"] = detected_classes
-    masks_data["color_image"] = color_image
-    masks_data["depth_image"] = depth_image
-    return serial, masks_data
-  
-  def process_mask(serial, masks_obj, mask, class_id):
-    color = class_names[class_id]
-    x, y = np.where(mask)
-    coords = np.column_stack((y, x))
-
-    depth = masks_obj["depth_image"][mask != 0]
-
-    rvec, tvec = device_transforms[serial]
-    world_coords_seg = p2w.pixel_to_world(
-      coords, depth,
-      realsense_obj.devices[serial][realsense_obj.CAMERA_MATRIX_KEY],
-      rvec, tvec
-    )
-
-    if alignment_correction_transforms and serial in alignment_correction_transforms:
-      transform = alignment_correction_transforms[serial]
-      R = transform[:3, :3]
-      t = transform[:3, 3]
-      world_coords_seg = world_coords_seg @ R.T + t
-
-    rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
-    xyzrgb = np.column_stack((world_coords_seg, rgb))
-
-    return color, mask, xyzrgb
+    with torch.no_grad():
+      return whole_finger_seg_model([inputs])[0]
 
   view_count = 0
   filtered_xyzrgb = []
@@ -352,37 +297,79 @@ def getInstanceSegmentedPointCloud2(
   while view_count < num_views:
     start_time = time.time()
     
-    # Capture frames once with lock
-    if camera_lock:
-      with camera_lock:
-        all_frames = realsense_obj.get_frames()
-    else:
-      all_frames = realsense_obj.get_frames()
+    # Capture frames once - add delay to ensure cameras are ready
+    time.sleep(0.05)
+    all_frames = realsense_obj.get_frames()
+    print(f"Captured frames from {len(all_frames)} cameras")
     
-    # Sequential processing to avoid CUDA threading issues
+    # Process each device sequentially
     device_masks = {}
-    for serial in realsense_obj.devices.keys():
-      serial, masks_data = process_device(serial, all_frames)
+    for idx, serial in enumerate(realsense_obj.devices.keys()):
+      print(f"  Processing camera {idx+1}/{len(realsense_obj.devices.keys())}: {serial}")
+      masks_data = {}
+      
+      color_image = all_frames[serial]["color_image"]
+      depth_image = all_frames[serial]["depth_image"]
+
+      # Run inference
+      outputs = run_inference(color_image)
+      instances = outputs["instances"].to("cpu")
+      detected_classes = instances.pred_classes.numpy()
+      detected_masks = instances.pred_masks.numpy() if instances.has("pred_masks") else None
+
+      # Apply filters if needed
+      if bilat_smoothing:
+        depth_float = depth_image.astype(np.float32)
+        depth_image = cv2.bilateralFilter(depth_float, d=15, sigmaColor=5, sigmaSpace=80)
+      if median_filter:
+        depth_float = depth_image.astype(np.float32)
+        depth_image = cv2.medianBlur(depth_float, 5)
+
+      masks_data["masks"] = detected_masks
+      masks_data["classes"] = detected_classes
+      masks_data["color_image"] = color_image
+      masks_data["depth_image"] = depth_image
       device_masks[serial] = masks_data
     
     end_time = time.time()
-    print(f"total seg inference: {end_time - start_time}")
+    print(f"Total seg inference: {end_time - start_time:.2f}s")
 
+    # Process masks sequentially
     device_bitmasks = {}
     for serial, masks_obj in device_masks.items():
       color_bitmasks = defaultdict(list)
       
-      # Process masks with threading for CPU-bound operations
-      with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = []
-        for mask, class_id in zip(masks_obj["masks"], masks_obj["classes"]):
-          futures.append(executor.submit(process_mask, serial, masks_obj, mask, class_id))
+      # Process each mask sequentially
+      for mask, class_id in zip(masks_obj["masks"], masks_obj["classes"]):
+        color = class_names[class_id]
+        color_bitmasks[color].append(mask)
+        
+        # Extract points from mask
+        x, y = np.where(mask)
+        coords = np.column_stack((y, x))
+        depth = masks_obj["depth_image"][mask != 0]
 
-        for future in as_completed(futures):
-          color, mask, xyzrgb = future.result()
-          color_bitmasks[color].append(mask)
-          filtered_xyzrgb.append(xyzrgb)
+        # Convert to world coordinates
+        rvec, tvec = device_transforms[serial]
+        world_coords_seg = p2w.pixel_to_world(
+          coords, depth,
+          realsense_obj.devices[serial][realsense_obj.CAMERA_MATRIX_KEY],
+          rvec, tvec
+        )
 
+        # Apply alignment correction if available
+        if alignment_correction_transforms and serial in alignment_correction_transforms:
+          transform = alignment_correction_transforms[serial]
+          R = transform[:3, :3]
+          t = transform[:3, 3]
+          world_coords_seg = world_coords_seg @ R.T + t
+
+        # Get RGB colors
+        rgb = masks_obj["color_image"][mask != 0][:, [2, 1, 0]] / 255.0
+        xyzrgb = np.column_stack((world_coords_seg, rgb))
+        filtered_xyzrgb.append(xyzrgb)
+
+      # Create merged bitmasks for each class
       device_bitmasks[serial] = {
         cls: np.bitwise_or.reduce(masks, axis=0)
         for cls, masks in color_bitmasks.items()
@@ -391,6 +378,7 @@ def getInstanceSegmentedPointCloud2(
     view_count += 1
     print(f"capture {view_count}")
 
+  # Stack and filter all points
   filtered_xyzrgb = np.vstack(filtered_xyzrgb)
   filtered_xyzrgb = helpers.FilterDistance(filtered_xyzrgb, [280, 350, 0])
 
@@ -418,12 +406,13 @@ def makeCharucoGridPointCloud(charuco_obj, grid_resolution):
   return grid_pcd
 
 
-def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, axis_dim, device_trans, inference_lock=None):
+def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, axis_dim, device_trans):
   color_image = frame["color_image"]
   depth_image = frame["depth_image"]
   camera_matrix = realsense_obj.devices[cam_serial][realsense_obj.CAMERA_MATRIX_KEY]
   rvec, tvec = device_trans[cam_serial]
 
+  # Build model
   model = build_model(cfg)
   model.eval()
   DetectionCheckpointer(model).load(cfg.MODEL.WEIGHTS)
@@ -438,14 +427,8 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, a
     image = inference_transform.get_transform(image).apply_image(image)
     image = image.astype("float32").transpose(2, 0, 1)
     inputs = {"image": torch.as_tensor(image).cuda(), "height": height, "width": width}
-    
-    if inference_lock:
-      with inference_lock:
-        with torch.no_grad():
-          return model([inputs])[0]
-    else:
-      with torch.no_grad():
-        return model([inputs])[0]
+    with torch.no_grad():
+      return model([inputs])[0]
   
   start_time = time.time()
   outputs = run_inference(color_image)
@@ -490,7 +473,8 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, a
       )
       realworld_keypoints[kp_name] = world_coords
       center_pixel_coord = [x, y]
-      
+    
+    # Solve PnP for rotation
     success, part_rvec, part_tvec = cv2.solvePnP(
       np.array(obj_points, dtype=np.float32),
       np.array(pixel_points, dtype=np.float32),
@@ -506,12 +490,11 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, a
   return parts_list, num_instances
 
 
-def getDevicePointclouds(realsense_obj, device_transforms, camera_lock):
+def getDevicePointclouds(realsense_obj, device_transforms):
   device_pcds = {}
   voxel_size = 0.5
   
-  with camera_lock:
-    frames = realsense_obj.get_frames()
+  frames = realsense_obj.get_frames()
   
   for serial, frame_obj in frames.items():
     color_image = frame_obj["color_image"]
@@ -521,6 +504,7 @@ def getDevicePointclouds(realsense_obj, device_transforms, camera_lock):
     xx, yy = np.meshgrid(np.arange(w), np.arange(h))
     depth = depth_image.flatten()
 
+    # Filter out invalid depth
     valid = depth > 0
     xx = xx.flatten()[valid]
     yy = yy.flatten()[valid]
@@ -565,6 +549,7 @@ def getDeviceAlignmentTransformation(device_pcds, with_color_icp: bool = False) 
       count += 1
       continue
 
+    # Perform ICP registration
     icp_res = o3d.pipelines.registration.registration_icp(
       source_pcd, cumulative_target, 7,
       estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
