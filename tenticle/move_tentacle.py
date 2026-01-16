@@ -13,6 +13,8 @@ from skimage.morphology import medial_axis
 from scipy.optimize import curve_fit
 from scipy.interpolate import splprep, splev, make_lsq_spline, BSpline
 from itertools import combinations
+import queue
+import threading
 
 file_path = Path(__file__).parent.resolve()
 from cares_lib.dynamixel.Gripper import Gripper, GripperError
@@ -272,6 +274,77 @@ def euclidean_distance_3d_numpy(point1, point2):
   distance = np.linalg.norm(p1_array - p2_array)
   return distance
 
+def get_curve_length(curve):
+  """Calculate total arc length of curve."""
+  segment_lengths = np.linalg.norm(np.diff(curve, axis=0), axis=1)
+  return np.sum(segment_lengths)
+
+def compare_curve_pair(curve_1, curve_2):
+  L1 = get_curve_length(curve_1)
+  L2 = get_curve_length(curve_2)
+  
+  length_lim = min(L1, L2)
+  
+  resample_1, _ = tentacle_fit.resampleCurvePoints(curve_1, point_dist_lim=100, length_lim=length_lim)
+  resample_2, _ = tentacle_fit.resampleCurvePoints(curve_2, point_dist_lim=100, length_lim=length_lim)
+  
+  L1 = get_curve_length(resample_1)
+  L2 = get_curve_length(resample_2)
+  print("AFTER")
+  print(f"L1: {L1}\nL2: {L2}")
+  
+  squared_errors = np.sum((resample_1 - resample_2) ** 2, axis=1)
+  rmse = np.sqrt(np.mean(squared_errors))
+  
+# ---------- Non-blocking visualization ----------
+class Open3DVisualizer:
+  def __init__(self):
+    self.vis_queue = queue.Queue(maxsize=1)
+    self.running = True
+    self.thread = threading.Thread(target=self._visualization_loop, daemon=True)
+    self.thread.start()
+  
+  def _visualization_loop(self):
+    """Run in separate thread to avoid blocking main loop"""
+    while self.running:
+      try:
+        data = self.vis_queue.get(timeout=0.1)
+        if data is not None:
+          transforms, aligned_models, pcd = data
+          axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+          all_items = list(aligned_models) + [pcd, axis]
+          
+          # Non-blocking visualization with timeout
+          vis = o3d.visualization.Visualizer()
+          vis.create_window(window_name="Finger Alignment", visible=True)
+          for item in all_items:
+            vis.add_geometry(item)
+          
+          # Update for a short time then close
+          for _ in range(10):  # Show for ~1 second
+            vis.poll_events()
+            vis.update_renderer()
+            time.sleep(0.1)
+          vis.destroy_window()
+      except queue.Empty:
+        continue
+      except Exception as e:
+        print(f"Visualization error: {e}")
+  
+  def show(self, transforms, aligned_models, pcd):
+    """Non-blocking - just queue the data"""
+    try:
+      # Replace old data if queue is full
+      if self.vis_queue.full():
+        self.vis_queue.get_nowait()
+      self.vis_queue.put_nowait((transforms, aligned_models, pcd))
+    except:
+      pass
+  
+  def stop(self):
+    self.running = False
+    self.thread.join(timeout=1.0)
+
 def main(gripper_config):
   options = [
     "random move",
@@ -285,7 +358,10 @@ def main(gripper_config):
     "B-spline vs polynomial",
     "view full point cloud",
     "validate fitted centerpath (direct pairwise)",
-    "validate fitted centerpath (Arc-length reparameterization)"
+    "validate fitted centerpath (Arc-length reparameterization)",
+    "validate fitted centerpath (custom resampling)",
+    "validate fitted centerpath (overlap distance resampling)",
+    "test equal width tentacle",
   ]
   display_message = "Select process to run:\n"
   for index, option in enumerate(options):
@@ -918,7 +994,8 @@ def main(gripper_config):
               coord_copy = copy.deepcopy(coord)
               if coord_index > 0:
                 curr_curve_length += euclidean_distance_3d_numpy(curve_points[coord_index-1], coord_copy)
-              coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=12)
+              # coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=12)
+              coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * 15
               adjusted_curve.append(coord_copy)
             curve_points = adjusted_curve
             
@@ -1117,8 +1194,8 @@ def main(gripper_config):
       time.sleep(0.05)
       
       while True:
-        gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
-        time.sleep(0.05)
+        # gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        # time.sleep(0.05)
 
         all_frames = tentacle_fit.get_frames()
 
@@ -1163,7 +1240,7 @@ def main(gripper_config):
             coord_copy = copy.deepcopy(coord)
             if coord_index > 0:
               curr_curve_length += euclidean_distance_3d_numpy(curve_points[coord_index-1], coord_copy)
-            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=12)
+            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=11, length=200)
             adjusted_curve.append(coord_copy)
           curve_points = adjusted_curve
           
@@ -1177,7 +1254,7 @@ def main(gripper_config):
           curve_meshs_array += curve_meshs
           medial_meshs_array += medial_meshs
           
-          coeffs_funcs, curve_points = tentacle_fit.fitPointsToCurve(fitter.ordered_points, use_arclength_resampling=True)
+          curve_points, coeffs_funcs = tentacle_fit.fitPointsToCurve(fitter.ordered_points, use_arclength_resampling=True)
           fitted_curve_data[serial] = curve_points
           
           cam_count += 1
@@ -1194,7 +1271,314 @@ def main(gripper_config):
 
         gripper.home()
         time.sleep(0.05)
+        
+    case 13:
+      gripper = Gripper(gripper_config)
+      TIME_BASED_DRIVE = 4
+      SetDriveMode(gripper, TIME_BASED_DRIVE)
+      setDriveTime(gripper, 1500)
+
+      tentacle_fit = TF(
+        "/home/anyone/Documents/masters/object_detection/configs/tentacle/finger_whole_training_setup.json"
+      )
+      tentacle_fit.initialize()
+      
+      while True:
+        # gripper.home()
+        # time.sleep(0.05)
+        # gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        # time.sleep(0.05)
+
+        all_frames = tentacle_fit.get_frames()
+
+        masks_data = tentacle_fit.get_tentacle_masks()
+        
+        xyz, rgb = tentacle_fit.get_segment_xyzrgb()
+        xyz = np.vstack(xyz)
+        rgb = np.vstack(rgb)
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        pcd.colors = o3d.utility.Vector3dVector(rgb)
+        voxel_size = 0.5
+        pcd = pcd.voxel_down_sample(voxel_size)
+        pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+        all_medial_xyz, medial_xyz_obj = tentacle_fit.getTentacleMedialXYZ(use_longest_path=True)
+        
+        cam_count = 0
+        num_coeffs = 8          
+        num_samples = 100
+        
+        fitted_curves= []
+        
+        smallest_dist = 240
+        for serial, xyz in medial_xyz_obj.items():
+          fitter = TentacleCurveFitter(xyz)
+          fitter.order_points_by_distance(start_at_highest=True)  # Orders along tentacle path
+          # print(f"ordered vertial distance: {[coord[2] for coord in fitter.ordered_points]}")
+          # fitter.filter_outliers(
+          #   threshold_distance=5,   # Remove points >0.15 units away
+          #   use_statistical=False,
+          #   iterations=2               # Apply twice for aggressive cleaning
+          # )
           
+          coeffs_x, coeffs_y, coeffs_z = fit_polynomial_curve(fitter.ordered_points, num_coeffs)
+          curve_points = eval_curve(coeffs_x, coeffs_y, coeffs_z, num_samples)
+          
+          # offset spline to center of tentacle
+          axis_index, offset_direction = MIDPOINT_OFFSET[serial]
+          curr_curve_length = 0
+          adjusted_curve = []
+          for coord_index, coord in enumerate(curve_points):
+            coord_copy = copy.deepcopy(coord)
+            if coord_index > 0:
+              curr_curve_length += euclidean_distance_3d_numpy(curve_points[coord_index-1], coord_copy)
+            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=11, length=250)
+            adjusted_curve.append(coord_copy)
+          curve_points = np.array(adjusted_curve)
+          
+          fitted_curves.append(curve_points)
+          
+          cam_count += 1
+        
+        unique_pairs = list(combinations(fitted_curves, 2))
+
+        for pair in unique_pairs:
+          curve_1 = pair[0]
+          curve_2 = pair[1]
+          
+          L1 = get_curve_length(curve_1)
+          L2 = get_curve_length(curve_2)
+          
+          length_lim = min(L1, L2)
+          print(f"L1: {L1}\nL2: {L2}\nlength_lim: {length_lim}")
+          
+          resample_1, _ = tentacle_fit.resampleCurvePoints(curve_1, point_dist_lim=100, length_lim=length_lim)
+          resample_2, _ = tentacle_fit.resampleCurvePoints(curve_2, point_dist_lim=100, length_lim=length_lim)
+          
+          L1 = get_curve_length(resample_1)
+          L2 = get_curve_length(resample_2)
+          print("AFTER")
+          print(f"L1: {L1}\nL2: {L2}")
+          
+          squared_errors = np.sum((resample_1 - resample_2) ** 2, axis=1)
+          rmse = np.sqrt(np.mean(squared_errors))
+          
+          count = 0
+          curve_meshs_array = []
+          for curve_points in [resample_1, resample_2]:
+            color = [0, 0, 0]
+            color[count] = 1
+            curve_color = o3d.utility.Vector3dVector([color for _ in range(len(curve_points))])
+            curve_meshs = draw_spheres(curve_points, curve_color, show=False, radius=1)
+            
+            curve_meshs_array += curve_meshs
+            
+            count += 1
+          
+          print(f"Error: {rmse}")
+          axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
+          all_items = [pcd, axis] + curve_meshs_array
+          o3d.visualization.draw_geometries(all_items)
+
+    case 14:
+      gripper = Gripper(gripper_config)
+      TIME_BASED_DRIVE = 4
+      SetDriveMode(gripper, TIME_BASED_DRIVE)
+      setDriveTime(gripper, 1500)
+      
+      
+      RMSE_RES_PATH = "/home/anyone/Documents/masters/tenticle/rmse_res.json"
+      
+      saved_rmse_res = []
+      if os.path.exists(RMSE_RES_PATH):
+        with open(RMSE_RES_PATH, "r") as f:
+          try:
+            saved_rmse_res = json.load(f)
+            print(f"saved: {saved_rmse_res}")
+            # Ensure we’re working with a list
+            if not isinstance(saved_rmse_res, list):
+              saved_rmse_res = []
+          except json.JSONDecodeError:
+            # File is empty or invalid
+            saved_rmse_res = []
+      else:
+        file_path = Path(RMSE_RES_PATH)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        saved_rmse_res = []
+
+      tentacle_fit = TF(
+        "/home/anyone/Documents/masters/object_detection/configs/tentacle/finger_whole_training_setup.json"
+      )
+      tentacle_fit.initialize()
+      
+      visualizer = Open3DVisualizer()
+      
+      num_iteration = 100
+      for iteration in range(num_iteration):
+        print(f"\n=== Iteration {iteration + 1}/{num_iteration} ===")
+        
+        gripper.home()
+        time.sleep(0.05)
+        gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        time.sleep(0.05)
+
+        all_frames = tentacle_fit.get_frames()
+
+        masks_data = tentacle_fit.get_tentacle_masks()
+        
+        xyz, rgb = tentacle_fit.get_segment_xyzrgb()
+        xyz = np.vstack(xyz)
+        rgb = np.vstack(rgb)
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        pcd.colors = o3d.utility.Vector3dVector(rgb)
+        voxel_size = 0.5
+        pcd = pcd.voxel_down_sample(voxel_size)
+        pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+        all_medial_xyz, medial_xyz_obj = tentacle_fit.getTentacleMedialXYZ(use_longest_path=True)
+        all_medial_curves = tentacle_fit.fitMedialAxisToCurve()
+        
+        offset_aligned = {}
+        for serial, curve_data in all_medial_curves.items():
+          curve_points, coeffs = curve_data
+          
+          # offset spline to center of tentacle
+          axis_index, offset_direction = MIDPOINT_OFFSET[serial]
+          curr_curve_length = 0
+          adjusted_curve = []
+          for coord_index, coord in enumerate(curve_points):
+            coord_copy = copy.deepcopy(coord)
+            if coord_index > 0:
+              curr_curve_length += euclidean_distance_3d_numpy(curve_points[coord_index-1], coord_copy)
+            # coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=11, length=250)
+            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * 15
+            adjusted_curve.append(coord_copy)
+          curve_points = np.array(adjusted_curve)
+          
+          offset_aligned[serial] = (curve_points, coeffs)
+          
+        all_rmse_data = tentacle_fit.compareFittedCurves(offset_aligned)
+        for rmse_data in all_rmse_data.values():
+          rmse, [resampled_1, resampled_2] = rmse_data
+          count = 0
+          curve_meshs_array = []
+          for curve_points in [resampled_1, resampled_2]:
+            color = [0, 0, 0]
+            color[count] = 1
+            curve_color = o3d.utility.Vector3dVector([color for _ in range(len(curve_points))])
+            curve_meshs = draw_spheres(curve_points, curve_color, show=False, radius=1)
+            
+            curve_meshs_array += curve_meshs
+            
+            count += 1
+          
+          axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
+          # all_items = [pcd, axis] + curve_meshs_array
+          # o3d.visualization.draw_geometries(all_items)
+          
+          # # Queue visualization (non-blocking)
+          # visualizer.show([], curve_meshs_array, pcd)
+          # # Small delay between iterations
+          # time.sleep(0.5)
+
+          saved_rmse_res.append({
+            "rmse": rmse,
+          })
+
+        try:
+          with open(RMSE_RES_PATH, "w") as json_file:
+            json.dump(saved_rmse_res, json_file, indent=2) # 'indent' for pretty-printing
+            print("Data successfully written to output.json")
+        except IOError as e:
+          print(f"Error writing to file: {e}")
+          
+      # visualizer.stop()
+    
+    case 15:
+      gripper = Gripper(gripper_config)
+      TIME_BASED_DRIVE = 4
+      SetDriveMode(gripper, TIME_BASED_DRIVE)
+      setDriveTime(gripper, 1500)
+
+      tentacle_fit = TF(
+        "/home/anyone/Documents/masters/object_detection/configs/tentacle/finger_whole_training_setup.json"
+      )
+      tentacle_fit.initialize()
+      
+      num_iteration = 100
+      while True:
+        gripper.home()
+        time.sleep(0.05)
+        gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        time.sleep(0.05)
+
+        all_frames = tentacle_fit.get_frames()
+
+        masks_data = tentacle_fit.get_tentacle_masks()
+        
+        xyz, rgb = tentacle_fit.get_segment_xyzrgb()
+        xyz = np.vstack(xyz)
+        rgb = np.vstack(rgb)
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        pcd.colors = o3d.utility.Vector3dVector(rgb)
+        voxel_size = 0.5
+        pcd = pcd.voxel_down_sample(voxel_size)
+        pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+        all_medial_xyz, medial_xyz_obj = tentacle_fit.getTentacleMedialXYZ(use_longest_path=True)
+        
+        cumulative_shifted_medial_xyz = []
+        count = 0
+        for serial, medial_xyz in medial_xyz_obj.items():
+          # if count != 0: continue
+          axis_index, offset_direction = MIDPOINT_OFFSET[serial]
+          print(axis_index, offset_direction)
+          medial_xyz[:, axis_index] += offset_direction * 12
+          print(serial, medial_xyz.shape)
+          cumulative_shifted_medial_xyz.append(medial_xyz)
+          count += 1
+        cumulative_shifted_medial_xyz = np.concatenate(cumulative_shifted_medial_xyz, axis=0)
+        print(cumulative_shifted_medial_xyz.shape)
+        
+        sorted_indices = np.argsort(cumulative_shifted_medial_xyz[:, 2])
+        ordered_all_medial_xyz = cumulative_shifted_medial_xyz[sorted_indices]
+        # ordered_all_medial_xyz = tentacle_fit.order_points_by_distance(cumulative_shifted_medial_xyz)
+        print(ordered_all_medial_xyz.shape)
+        
+        fitted_curve_points, _ = tentacle_fit.fitPointsToCurve(ordered_all_medial_xyz, num_samples=200)
+        
+        # # longest medial path
+        N = len(ordered_all_medial_xyz)
+        colors = [
+          [i / (N - 1),        # R goes 0 → 1
+          0,                 
+          1 - i / (N - 1)]    # B goes 1 → 0
+          for i in range(N)
+        ]
+        medial_rgb = o3d.utility.Vector3dVector(colors)
+        all_medial_meshs = draw_spheres(ordered_all_medial_xyz, medial_rgb, show=False, radius=0.5)
+        
+        # # longest medial path
+        N = len(fitted_curve_points)
+        colors = [
+          [i / (N - 1),        # R goes 0 → 1
+          0,                 
+          1 - i / (N - 1)]    # B goes 1 → 0
+          for i in range(N)
+        ]
+        medial_rgb = o3d.utility.Vector3dVector(colors)
+        curve_meshs = draw_spheres(fitted_curve_points, medial_rgb, show=False, radius=1.5)
+        
+        
+        axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
+        all_items = [axis, pcd] + all_medial_meshs
+        o3d.visualization.draw_geometries(all_items)
+        
+        
+
 if __name__ == "__main__":
   config = pydantic.parse_file_as(
     path="/home/anyone/Documents/masters/tenticle/tentacle_configs/gripper_config.json",
