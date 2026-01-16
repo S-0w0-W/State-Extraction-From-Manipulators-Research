@@ -22,7 +22,7 @@ def Filter3DOutlier(array, z_score_threshold = 2.5):
 
   return filtered_arr
 
-def FilterDistance(array, upper_bound = [300, 420, -30], lower_bound = (0, 0, -300)):
+def FilterDistance(array, upper_bound = [300, 420, -30], lower_bound = [0, 0, -300]):
   arr_copy = array
   if not isinstance(arr_copy, np.ndarray):
     print('NOT NP')
@@ -100,3 +100,86 @@ def has_overlap(mask, x, y, radius):
   region = mask[y1:y2+1, x1:x2+1]
   return np.any(region)   # True if any overlap
 
+# def relative_transform(base, align_to_base_list):
+#   """
+#   Returns the 4x4 transform of object A relative to object B.
+#   """
+#   aligned_list = []
+#   for not_aligned in align_to_base_list:
+#     not_aligned_inv = np.linalg.inv(not_aligned)
+#     aligned_list.append(not_aligned_inv @ base)
+
+#   return aligned_list
+
+def relative_transform(base, world_transform_list):
+    """
+    Given a base 4x4 transform (in world frame) and a list of other 4x4
+    transforms (in world frame), return their transforms relative to base.
+    """
+    print(base)
+    base_inv = np.linalg.inv(base)
+    aligned = [base_inv @ T for T in world_transform_list]
+    return aligned
+
+import numpy as np
+
+def euclidean_distance_between_objects(base_T, other_Ts):
+  """
+  Compute Euclidean distances from multiple objects to a base object.
+  Works even if inputs are Python lists.
+  """
+  base_T = np.array(base_T["trans"])
+  base_pos = base_T[:3, 3]
+
+  distances = []
+  for T in other_Ts:
+    pos = T["trans"][:3, 3]
+    dist = np.linalg.norm(pos - base_pos)
+    distances.append({
+      "name": T['part_name'],
+      "euc_dist": dist,
+    })
+
+  return distances
+
+def euclidean_distance_between_3d_points(base_T, other_Ts):
+  base_T = np.array(base_T)
+
+  distances = []
+  for T in other_Ts:
+    T = np.array(T)
+    dist = np.linalg.norm(base_T - T)
+    distances.append(dist)
+
+  return distances
+
+def revert_rotation_then_get_translation(T):
+  R = T[:3, :3]
+  t = T[:3, 3]
+  t_no_rot = R.T @ t  # apply inverse rotation
+  return t_no_rot
+
+def offset_point_from_transform(T, axis, distance):
+  origin = T[:3, 3]
+  axis_index = {'x': 0, 'y': 1, 'z': 2}[axis.lower()]
+  direction = T[:3, axis_index]
+  direction /= np.linalg.norm(direction)
+  return origin - distance * direction
+
+def offset_transform_along_axis(T, axis, distance):
+    """
+    Returns a new 4x4 transform with the translation offset along
+    one of the local axes ('x', 'y', or 'z') by the given distance.
+    """
+    T = np.array(T, dtype=float)
+    new_T = T.copy()
+
+    # Extract axis direction in world coordinates
+    axis_index = {'x': 0, 'y': 1, 'z': 2}[axis.lower()]
+    direction = T[:3, axis_index]
+    direction /= np.linalg.norm(direction)
+
+    # Apply offset to translation
+    new_T[:3, 3] = T[:3, 3] + distance * direction
+
+    return new_T
