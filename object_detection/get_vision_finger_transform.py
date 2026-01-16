@@ -97,6 +97,7 @@ def getInstanceSegmentedPointCloud(
       depth_image = np.empty(1)
       outputs = None
 
+      print(len(detected_masks))
       while (len(detected_masks) < 3):
         all_frames = realsense_obj.get_frames()
         color_image = all_frames[serial]["color_image"]
@@ -392,20 +393,20 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_obj, cam_serial, a
       flags=cv2.SOLVEPNP_P3P
     )
 
-    projected_points, _ = cv2.projectPoints(
-      np.array(obj_points, dtype=np.float32), part_rvec, part_tvec, camera_matrix, None
-    )
+    # projected_points, _ = cv2.projectPoints(
+    #   np.array(obj_points, dtype=np.float32), part_rvec, part_tvec, camera_matrix, None
+    # )
 
-    # Compute reprojection error
-    error = np.mean(np.linalg.norm(pixel_points - projected_points.squeeze(), axis=1))
-    # print(f"{class_name} Reprojection error:", error)
+    # # Compute reprojection error
+    # error = np.mean(np.linalg.norm(pixel_points - projected_points.squeeze(), axis=1))
+    # # print(f"{class_name} Reprojection error:", error)
 
-    rotation_matrix, _ = cv2.Rodrigues(part_rvec)
+    # rotation_matrix, _ = cv2.Rodrigues(part_rvec)
 
     part_data["keypoints"] = realworld_keypoints
     part_data["center_pixel_coord"] = center_pixel_coord
-    part_data["rotation"] = rotation_matrix
-    part_data["pnp_reprojection_err"] = error
+    # part_data["rotation"] = rotation_matrix
+    # part_data["pnp_reprojection_err"] = error
     part_data["name"] =  class_name
     parts_list.append(part_data)
 
@@ -559,7 +560,7 @@ def main():
   device_alignment_transforms = getDeviceAlignmentTransformation(device_pcds)
 
   # pre rotate certain fingers
-  models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, True, True)
+  models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10, True, True)
   origin = [0, 0, 0]
   for model_obj in models:
     model = model_obj['model']
@@ -567,6 +568,8 @@ def main():
     if color in ['blue', 'yellow']:
       R = model.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
       model.rotate(R, center=origin)
+  
+  print(models)
   print("start")
 
   # get accumulated pointcloud from all devices
@@ -644,12 +647,12 @@ def main():
         center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
       else:
         center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
-      icp_pair = (model_obj['model'], pcd, False, center_point)
+      icp_pair = (model_obj['model'], pcd, model_obj['path'], center_point)
       pairs.append(icp_pair)
-    
+
     start_time = time.time()
     with ThreadPoolExecutor() as executor:
-      threaded_icp_res = list(executor.map(lambda args: alignment.align_model_to_pointcloud_icp(*args), pairs))
+      threaded_icp_res = list(executor.map(lambda args: alignment.joint_icp_alignment(*args), pairs))
     end_time = time.time()
     duration = end_time - start_time
     print(f"threaded icp duration: {duration}")
@@ -659,9 +662,69 @@ def main():
     execution_time = end_time - total_start_time
     print(f"total transform finding time: {execution_time}")
 
-    transforms, aligned_models = zip(*threaded_icp_res)
+    transforms, aligned_models, joint_path = zip(*threaded_icp_res)
+    print(len(aligned_models))
+
+    # re-organise transforms into color groups
+    grouped_transforms = defaultdict(list)
+    base_part_name = 'top'
+    for icp_res in threaded_icp_res:
+      transform, aligned_model, joint_path = icp_res
+      color, part = joint_path
+      grouped_transforms[color].append({
+        "part_name": part,
+        "trans": transform,
+        "model": aligned_model
+      })
+
+    points_data = []
+    lines_data = []
+    curr_base = 0
+    for color, parts_arr in grouped_transforms.items():
+      if len(parts_arr) == 0: continue
+      print(color)
+
+      for part in parts_arr:
+        part["trans"] = helpers.offset_transform_along_axis(
+          part["trans"],
+          'z',
+          alignment.getPartOffsetTranslation(part['part_name'], True)
+        )
+      base_index = [i for i, part in enumerate(parts_arr) if part["part_name"] == base_part_name]
+      if len(base_index) == 0: continue
+      
+      base_data = parts_arr.pop(base_index[0])
+      other_data_array = parts_arr
+
+      base_pos = helpers.offset_point_from_transform(base_data['trans'], 'z', alignment.getPartOffsetTranslation(base_data['part_name'], True))
+      other_poses = [helpers.offset_point_from_transform(data['trans'], 'z', alignment.getPartOffsetTranslation(data['part_name'], True)) for data in other_data_array]
+
+      points_data += [base_pos] + other_poses
+      lines_data += [[curr_base, i+curr_base+1] for i in range(len(other_poses))]
+
+      # dists = helpers.euclidean_distance_between_objects(base_data, other_data_array)
+      dists = helpers.euclidean_distance_between_3d_points(base_pos, other_poses)
+      print(dists)
+      curr_base = len(points_data)
+
+    points_data = np.array(points_data)
+    lines_data = np.array(lines_data)
+
+    test_point_cloud = o3d.geometry.PointCloud()
+    test_point_cloud.points = o3d.utility.Vector3dVector(points_data)
+    test_point_cloud.colors = o3d.utility.Vector3dVector([[0, 0, 1] for _ in range(len(points_data))]) # Blue points
+
+    # 2. Plotting Lines
+    line_colors = [[1, 0, 0] for _ in range(len(lines_data))] # Red lines
+
+    line_set = o3d.geometry.LineSet()
+    line_set.points = o3d.utility.Vector3dVector(points_data)
+    line_set.lines = o3d.utility.Vector2iVector(lines_data)
+    line_set.colors = o3d.utility.Vector3dVector(line_colors)
+
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
-    all_items = list(aligned_models) + [pcd, axis]
+    # all_items = list(aligned_models) + [pcd, axis] + [test_point_cloud, line_set]
+    all_items = list(aligned_models) + [pcd, axis] + [test_point_cloud, line_set]
     o3d.visualization.draw_geometries(all_items)
 
   realsense_obj.stop_all_pipelines()
