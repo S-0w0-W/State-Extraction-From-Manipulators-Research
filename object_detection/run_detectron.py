@@ -23,7 +23,8 @@ from realsense_camera_d400s.charuco_calibration import CharucoCalibrate as cc
 from realsense_camera_d400s.camera_data import RealSenseCameraData as RS
 
 FINGER_WHOLE_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/finger_whole_training_setup.json"
-RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
+# RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
+RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/tentacle/rgb_val.yaml"
 FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/rgb_val.yaml"
 FINGER_KEYPOINT_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
 
@@ -400,7 +401,9 @@ options = [
   "model fitting with filters",
   "transform using axis detection",
   "test icp on captured pointclouds",
-  "fit model with pointcloud icp transforms"
+  "fit model with pointcloud icp transforms",
+  "test joint segments relative to its own finger's base",
+  "show colored multi-finger finger models"
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -469,7 +472,7 @@ match num:
     whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
     whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
     whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
-    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue"]
 
     whole_finger_seg_model = build_model(whole_finger_seg_cfg)
     whole_finger_seg_model.eval()
@@ -1203,7 +1206,7 @@ match num:
     models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply")
     for colorstr, color_meshs in models.items():
       for partstr, part in color_meshs.items():
-        mesh, path = part
+        mesh = part
         transform = np.eye(4)
         match colorstr:
           case 'blue':
@@ -1244,7 +1247,7 @@ match num:
     grid_pcd = makeCharucoGridPointCloud(50)
     all_meshs = unaligned_models + aligned_models
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
-    all_items =  [pcd, grid_pcd, edge_pcd.paint_uniform_color([1,0,0]),  axis]
+    all_items =  all_meshs + model_point_clouds + [pcd, grid_pcd,  axis]
     o3d.visualization.draw_geometries(all_items)
   case 10:
     CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
@@ -1487,7 +1490,7 @@ match num:
     target_pcd = capture_pcds["211422061480"]
     cumulative_target = copy.deepcopy(target_pcd)
     cumulative_target_with_color_icp = copy.deepcopy(target_pcd)
-    for serial in ["211222063916", "211422062075"]:
+    for serial in ["211222063916", "211422062075", "827312072339"]:
       print(f"serial: {serial}\npcd: {capture_pcds[serial]}")
       source_pcd = capture_pcds[serial]
 
@@ -1671,3 +1674,63 @@ match num:
       axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
       all_items = aligned_models + [pcd, grid_pcd, axis]
       o3d.visualization.draw_geometries(all_items)
+
+  case 13:
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, False, True)
+    model_meshs = [pcdObj['model'] for pcdObj in models]
+    center_points = []
+    model_pcds = []
+    for i in range(len(model_meshs)):
+      mesh = model_meshs[i]
+      mesh.translate([i*100, 0, 0])
+      center = mesh.get_center()
+      mesh_pcd = mesh.sample_points_uniformly(number_of_points=5000)
+      model_pcds.append(mesh_pcd)
+      center_points.append(center)
+
+    centers_pcd = o3d.geometry.PointCloud()
+    centers_pcd.points = o3d.utility.Vector3dVector(center_points)
+    centers_pcd.colors = o3d.utility.Vector3dVector([[0, 1, 0] for _ in range(len(center_points))])
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+    all_items = model_pcds + [centers_pcd, axis]
+
+    print(all_items)
+    o3d.visualization.draw_geometries(all_items)
+    
+  case 14:
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, flatten=True)
+    model_pcds = []
+    origin = [0, 0, 0]
+    for part in models:
+      path, mesh = part.values()
+      colorstr, part_name = path
+      transform = np.eye(4)
+      
+      match colorstr:
+        case 'blue':
+          R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+          mesh.rotate(R, center=origin)
+          transform  = alignment.create_transformation_matrix(
+            translation=[150, 100, -40]
+          )
+        case 'yellow':
+          R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+          mesh.rotate(R, center=origin)
+          transform  = alignment.create_transformation_matrix(
+            translation=[150, 280, -40]
+          )
+        case 'gray':
+          transform  = alignment.create_transformation_matrix(
+            translation=[60, 180, -40]
+          )
+        case 'red':
+          transform  = alignment.create_transformation_matrix(
+            translation=[240, 200, -40]
+          )
+      mesh.transform(transform)
+      model_pcds.append(mesh)
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+    all_items = model_pcds + [axis]
+    o3d.visualization.draw_geometries(all_items)
