@@ -1,7 +1,8 @@
-import os, json, torch
+import os, json, torch, cv2
 import numpy as np
 from detectron2.data import detection_utils as utils
 from detectron2.structures import BoxMode
+from pycocotools import mask as mask_utils
 
 def CreateDict(img_dir, annotation_json_path, isDepth = False):
   json_file = os.path.join(annotation_json_path)
@@ -37,11 +38,50 @@ def CreateDict(img_dir, annotation_json_path, isDepth = False):
     dataset_dicts.append(record)
   return dataset_dicts
 
-def MergeDicts(datasets, isDepth=False):
+def CreateDictCustomSam2(img_path, annotation_path, isDepth=None):
+  if not os.path.exists(annotation_path): return []
+  tracked_masks = torch.load(annotation_path, map_location="cpu")
+  dataset = []
+  for index, mask in tracked_masks.items():
+    original_img = cv2.imread(f"{img_path}/{index}.png")
+    height, width, channels = original_img.shape
+    record = {
+      "file_name": f"{img_path}/{index}.png",
+      "image_id": index,
+      "height": height,
+      "width": width,
+      "annotations": [],
+    }
+    # Skip if mask is empty
+    if mask.sum() == 0:
+      continue
+    # Calculate bbox
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0 or len(ys) == 0:
+      continue
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    bbox = [x0, y0, x1 - x0 + 1, y1 - y0 + 1]
+    
+    # Convert binary mask to RLE format
+    rle = mask_utils.encode(np.asfortranarray(mask))
+    rle['counts'] = rle['counts'].decode('utf-8')
+    
+    record["annotations"].append({
+      "bbox": bbox,
+      "bbox_mode": BoxMode.XYWH_ABS,
+      "category_id": 0,
+      "segmentation": rle,
+    })
+    dataset.append(record)
+  return dataset
+
+def MergeDicts(datasets, isDepth=False, isSam2 = False):
+  dict_func =  CreateDictCustomSam2 if isSam2 else CreateDict
   merged = []
   for dataset in datasets:
     merged.extend(
-      CreateDict(dataset["images_path"], dataset["annotation_path"], isDepth)
+      dict_func(dataset["images_path"], dataset["annotation_path"], isDepth)
     )
   return merged
 

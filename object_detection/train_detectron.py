@@ -20,6 +20,7 @@ CURR_DIR = str(Path.cwd())
 WHOLE_FINGER_CONFIG_FILE = CURR_DIR + "/configs/fingers_whole/finger_whole_training_setup.json"
 FINGER_SECTION_CONFIG_FILE = CURR_DIR + "/configs/finger_sections/finger_section_training_setup.json"
 FINGER_KEYPOINT_CONFIG_FILE = CURR_DIR + "/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
+TENTACLE_SINGLE_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/tentacle/finger_whole_training_setup.json"
 
 COCO_SEG = "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
 COCO_KEYPOINT = "COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"
@@ -35,11 +36,14 @@ class Trainer(DefaultTrainer):
 
 def main():
   setup_logger()
+  torch.cuda.empty_cache()
+  torch.cuda.reset_peak_memory_stats()
 
   options = [
     "Whole finger",
     "Finger segment",
     "Finger segment keypoints",
+    "tentacle single segment"
   ]
   display_message = "Select training type:\n"
   for index, option in enumerate(options):
@@ -65,6 +69,9 @@ def main():
     case 3:
       config_dir = FINGER_KEYPOINT_CONFIG_FILE
       pre_trained_model = COCO_KEYPOINT
+    case 4:
+      config_dir = TENTACLE_SINGLE_CONFIG_FILE
+      pre_trained_model = COCO_SEG
   
   with open(config_dir) as json_file:
     training_config = json.load(json_file)
@@ -85,7 +92,7 @@ def main():
       dataset_names.append(dataset["name"])
     merged_name = "+".join(dataset_names)
 
-    DatasetCatalog.register(merged_name, lambda: utils.MergeDicts(training_config["datasets"], is_depth))
+    DatasetCatalog.register(merged_name, lambda: utils.MergeDicts(training_config["datasets"], is_depth, isSam2=True))
     if "keypoint_names" in training_config.keys():
       MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
       MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
