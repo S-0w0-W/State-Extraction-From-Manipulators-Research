@@ -4,6 +4,7 @@ from collections import defaultdict
 import copy
 from scipy.optimize import curve_fit
 import networkx as nx
+from itertools import combinations
 
 from detectron2 import model_zoo
 from detectron2.config import get_cfg
@@ -53,6 +54,8 @@ class TentacleFitting():
     
     self.all_frames = None
     self.seg_masks = None
+    self.all_medial_axis = None
+    self.all_medial_axis_curves = None
 
   def init_cameras(self):
     print("Initializing cameras...")
@@ -150,7 +153,6 @@ class TentacleFitting():
 
       # Apply alignment correction if available
       if self.alignment_transforms and serial in self.alignment_transforms:
-        print("HAFHUHO")
         transform = self.alignment_transforms[serial]
         R = transform[:3, :3]
         t = transform[:3, 3]
@@ -217,7 +219,7 @@ class TentacleFitting():
     self.seg_masks = device_masks_copy
     return device_masks_copy
   
-  def getTentacleMedialXYZ(self, existing_frames = None, existing_masks = None, use_longest_path = False):
+  def  getTentacleMedialXYZ(self, existing_frames = None, existing_masks = None, use_longest_path = False):
     all_frames = existing_frames or self.all_frames or self.realsense.get_frames()
     all_masks =  existing_masks or self.seg_masks or self.get_tentacle_masks(all_frames)
     combined_xyz = []
@@ -280,6 +282,7 @@ class TentacleFitting():
       separated_xyz[serial] = world_coords_seg_copy
 
     combined_xyz = np.vstack(combined_xyz)
+    self.all_medial_axis = separated_xyz
     return combined_xyz, separated_xyz
 
   def getTentacleMedialAdjustment(self, distance_from_top):
@@ -287,28 +290,127 @@ class TentacleFitting():
     m = ((self.tentacle_base_width/2)/self.tentacle_length)
     return (m * -1 * distance_from_top) + self.tentacle_base_width/2
   
+  def fitMedialAxisToCurve(self, existing_axis_points = None):
+    all_medial_axis = existing_axis_points or self.all_medial_axis
+    medial_axis_curves = {}
+    for serial, medial_axis_xyz in all_medial_axis.items():
+      medial_axis_curves[serial] = self.fitPointsToCurve(medial_axis_xyz, num_samples=200)
+    
+    self.all_medial_axis_curves = medial_axis_curves
+    return medial_axis_curves
+  
   def fitPointsToCurve(
     self,
     xyz,
     fit_type = 'polynomial',
     num_coeffs = 8,
     num_samples = 100,
-    use_arclength_resampling = False,
-    num_dense_mult = 5,
   ):
     match fit_type:
       case 'b_spline':
         fit_func = fit_b_spline_curve
       case _:
         fit_func = fit_polynomial_curve
+        
+    ordered_xyz = self.order_points_by_distance(xyz, start_at_highest = True)
     
-    coeffs_x, coeffs_y, coeffs_z = fit_polynomial_curve(xyz, num_coeffs)
-    curve_points = eval_curve(coeffs_x, coeffs_y, coeffs_z, num_samples)
+    coeffs_x, coeffs_y, coeffs_z = fit_func(ordered_xyz, num_coeffs)
+    curve_points = self.eval_curve(coeffs_x, coeffs_y, coeffs_z, num_samples)
     
-    if use_arclength_resampling:
-      curve_points = resample_by_arclength(eval_curve(coeffs_x, coeffs_y, coeffs_z, num_samples*num_dense_mult))
+    return curve_points, (coeffs_x, coeffs_y, coeffs_z)
+  
+  def eval_curve(self, poly_x, poly_y, poly_z, n=500):
+    u_fine = np.linspace(0, 1, n)
+    curve = np.column_stack([
+      poly_x(u_fine),
+      poly_y(u_fine),
+      poly_z(u_fine)
+    ])
+    return curve
+  
+  def resampleCurvePoints(self, points, point_dist_lim = 5, length_lim = 240):
+    cum_dist = 0
+    # coeffs_funcs, curve_points = self.fitPointsToCurve(self.ordered_points, use_arclength_resampling=True)
+    curr_index = 1
+    for i in range(1, len(points)-1):
+      prev_xyz = points[i]
+      curr_xyz = points[i+1]
+      
+      curr_dist = np.linalg.norm(curr_xyz - prev_xyz)
+      cum_dist += curr_dist
+      if cum_dist >= length_lim or curr_dist > point_dist_lim:
+        break
+      
+      curr_index = i
+      
+    curve_points, coeffs_funcs = self.fitPointsToCurve(points[:curr_index])
+    return curve_points, cum_dist
+  
+  def compareFittedCurves(self, existing_fitted_curves = None):
+    curves = existing_fitted_curves or self.all_medial_axis_curves
     
-    return (coeffs_x, coeffs_y, coeffs_z), curve_points
+    fitted_curves= {}
+    for serial, curve_data in curves.items():
+      curve_points, curve_coeffs = curve_data
+      fitted_curves[serial] = curve_points
+    unique_pairs = list(combinations(fitted_curves.items(), 2))
+    
+    compare_res = {}
+    for pair in unique_pairs:
+      ((serial_1, curve_points_1), (serial_2, curve_points_2)) = pair
+      
+      L1 = get_curve_length(curve_points_1)
+      L2 = get_curve_length(curve_points_2)
+      length_lim = min(L1, L2)
+      
+      resample_1, L1 = self.resampleCurvePoints(curve_points_1, point_dist_lim=100, length_lim=length_lim)
+      resample_2, L2 = self.resampleCurvePoints(curve_points_2, point_dist_lim=100, length_lim=length_lim)
+      
+      squared_errors = np.sum((resample_1 - resample_2) ** 2, axis=1)
+      rmse = np.sqrt(np.mean(squared_errors))
+      
+      compare_res[f"{serial_1}-{serial_2}"] = (rmse, [resample_1, resample_2])
+    
+    return compare_res
+  
+  def order_points_by_distance(self, points, start_at_highest = False):
+    """
+    Order points along the tentacle using nearest neighbor approach.
+    """
+    n = len(points)
+    if n == 0:
+      return
+    
+    # vertical (y) axis is inverted so most negative val is highest up
+    start_idx = np.argmin([coord[2] for coord in points])
+    if not start_at_highest:
+      # Start from the point furthest from centroid (likely an end)
+      centroid = np.mean(points, axis=0)
+      distances = np.linalg.norm(points - centroid, axis=1)
+      start_idx = np.argmax(distances)
+    
+    ordered_indices = [start_idx]
+    remaining = set(range(n)) - {start_idx}
+    
+    # Greedy nearest neighbor ordering
+    while remaining:
+      current = ordered_indices[-1]
+      current_point = points[current]
+      
+      # Find nearest unvisited point
+      min_dist = float('inf')
+      nearest = None
+      for idx in remaining:
+        dist = np.linalg.norm(points[idx] - current_point)
+        if dist < min_dist:
+          min_dist = dist
+          nearest = idx
+      
+      ordered_indices.append(nearest)
+      remaining.remove(nearest)
+    
+    return points[ordered_indices]
+    
   
 def getDevicePointclouds(realsense_obj, device_transforms):
   device_pcds = {}
@@ -535,7 +637,7 @@ def fit_b_spline_curve(xyz, num_ctrl=20, degree=3):
   spl_y = make_lsq_spline(u, y, knots, degree)
   spl_z = make_lsq_spline(u, z, knots, degree)
 
-  return spl_x, spl_y, spl_z, knots
+  return spl_x, spl_y, spl_z
 
 def arc_length_param(xyz):
   d = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
@@ -560,11 +662,7 @@ def compute_arclength_param(xyz):
   u /= u[-1]  # normalize to [0,1]
   return u
 
-def eval_curve(poly_x, poly_y, poly_z, n=500):
-  u_fine = np.linspace(0, 1, n)
-  curve = np.column_stack([
-    poly_x(u_fine),
-    poly_y(u_fine),
-    poly_z(u_fine)
-  ])
-  return curve
+def get_curve_length(curve_points):
+  """Calculate total arc length of curve."""
+  segment_lengths = np.linalg.norm(np.diff(curve_points, axis=0), axis=1)
+  return np.sum(segment_lengths)
