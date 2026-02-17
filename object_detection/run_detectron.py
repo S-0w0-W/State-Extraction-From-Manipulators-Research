@@ -23,8 +23,8 @@ from realsense_camera_d400s.charuco_calibration import CharucoCalibrate as cc
 from realsense_camera_d400s.camera_data import RealSenseCameraData as RS
 
 FINGER_WHOLE_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/finger_whole_training_setup.json"
-# RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
-RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/tentacle/rgb_val.yaml"
+RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
+# RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/tentacle/rgb_val.yaml"
 FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/rgb_val.yaml"
 FINGER_KEYPOINT_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_axis/finger_keypoint_axis_training_setup.json"
 
@@ -234,29 +234,29 @@ def getJointAxisKeypoints(cfg, frame, dataset_name, realsense_camera, cam_serial
       realworld_keypoints[kp_name] = world_coords
       center_pixel_coord = [x, y]
     # calc rotation:
-    success, part_rvec, part_tvec = cv2.solvePnP(
-      np.array(obj_points, dtype=np.float32),
-      np.array(pixel_points, dtype=np.float32),
-      camera_matrix,
-      None,
-      flags=cv2.SOLVEPNP_P3P
-    )
-    print(f"{part_rvec}, {part_tvec}")
+    # success, part_rvec, part_tvec = cv2.solvePnP(
+    #   np.array(obj_points, dtype=np.float32),
+    #   np.array(pixel_points, dtype=np.float32),
+    #   camera_matrix,
+    #   None,
+    #   flags=cv2.SOLVEPNP_P3P
+    # )
+    # print(f"{part_rvec}, {part_tvec}")
 
-    projected_points, _ = cv2.projectPoints(
-      np.array(obj_points, dtype=np.float32), part_rvec, part_tvec, camera_matrix, None
-    )
+    # projected_points, _ = cv2.projectPoints(
+    #   np.array(obj_points, dtype=np.float32), part_rvec, part_tvec, camera_matrix, None
+    # )
 
-    # Compute reprojection error
-    error = np.mean(np.linalg.norm(pixel_points - projected_points.squeeze(), axis=1))
-    # print(f"{class_name} Reprojection error:", error)
+    # # Compute reprojection error
+    # error = np.mean(np.linalg.norm(pixel_points - projected_points.squeeze(), axis=1))
+    # # print(f"{class_name} Reprojection error:", error)
 
-    rotation_matrix, _ = cv2.Rodrigues(part_rvec)
+    # rotation_matrix, _ = cv2.Rodrigues(part_rvec)
 
     part_data["keypoints"] = realworld_keypoints
     part_data["center_pixel_coord"] = center_pixel_coord
-    part_data["rotation"] = rotation_matrix
-    part_data["pnp_reprojection_err"] = error
+    # part_data["rotation"] = rotation_matrix
+    # part_data["pnp_reprojection_err"] = error
     part_data["name"] =  class_name
     parts[class_name].append(part_data)
     parts_list.append(part_data)
@@ -401,9 +401,10 @@ options = [
   "model fitting with filters",
   "transform using axis detection",
   "test icp on captured pointclouds",
-  "fit model with pointcloud icp transforms",
+  "icp comparison: point, plane, color",
   "test joint segments relative to its own finger's base",
-  "show colored multi-finger finger models"
+  "show colored multi-finger finger models",
+  "hard code pos vs keypoint init"
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -928,21 +929,30 @@ match num:
 
       h, w = depth_image.shape
       xx, yy = np.meshgrid(np.arange(w), np.arange(h))
-      depth = depth_image.flatten()
+      
+      depth_float_bilat_smoothing = depth_image.astype(np.float32)
+      depth_bilat = cv2.bilateralFilter(depth_float_bilat_smoothing, d=15, sigmaColor=5, sigmaSpace=80)
+      depth_bilat = depth_bilat.flatten()
+      
+      depth_float_median_filter = depth_image.astype(np.float32)
+      depth_median = cv2.medianBlur(depth_float_median_filter, 5)
+      depth_median = depth_median.flatten()
+      
+      depth_maps = [depth_image, depth_bilat, depth_median]
+      
+      for depth in depth_maps:
+        # Filter out invalid depth (e.g., 0)
+        valid = depth > 0
+        xx = xx.flatten()[valid]
+        yy = yy.flatten()[valid]
+        depth = depth[valid]
 
-      # Filter out invalid depth (e.g., 0)
-      valid = depth > 0
-      xx = xx.flatten()[valid]
-      yy = yy.flatten()[valid]
-      depth = depth[valid]
+        pixel_coords = np.stack([xx, yy], axis=1)
+        world_coords_curr = p2w.pixel_to_world(pixel_coords, depth, camera_matrix, device_transforms[serial]["rvec"], device_transforms[serial]["tvec"])
 
-      pixel_coords = np.stack([xx, yy], axis=1)
-      world_coords_curr = p2w.pixel_to_world(pixel_coords, depth, camera_matrix, device_transforms[serial]["rvec"], device_transforms[serial]["tvec"])
-
-      world_coords = np.vstack([world_coords, world_coords_curr])
-      colors_curr = color_image[yy, xx].astype(np.float32) / 255.0
-      colors = np.vstack([colors, colors_curr])
-    # cv2.waitKey(0)
+        world_coords = np.vstack([world_coords, world_coords_curr])
+        colors_curr = color_image[yy, xx].astype(np.float32) / 255.0
+        colors = np.vstack([colors, colors_curr])
 
     xyzrgb = np.column_stack((world_coords, colors))
     world_coords = helpers.FilterDistance(xyzrgb)
@@ -1052,57 +1062,86 @@ match num:
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz)
     pcd.colors = o3d.utility.Vector3dVector(rgb)
+    # print(f"orginal: {len(pcd.points)}")
+    
+    # xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, bilat_smoothing=True)
+    # xyz = np.vstack(xyz)
+    # rgb = np.vstack(rgb)
+    # # print(f"xyz: {len(xyz)}")
+    # # print(f"rgb: {len(rgb)}")
+    # pcd_bilat = o3d.geometry.PointCloud()
+    # pcd_bilat.points = o3d.utility.Vector3dVector(xyz)
+    # pcd_bilat.colors = o3d.utility.Vector3dVector(rgb)
+    
+    # xyz, rgb, device_bitmasks = getInstanceSegmentedPointCloud(whole_finger_seg_config, "multi_finger", 3, median_filter=True)
+    # xyz = np.vstack(xyz)
+    # rgb = np.vstack(rgb)
+    # # print(f"xyz: {len(xyz)}")
+    # # print(f"rgb: {len(rgb)}")
+    # pcd_median_blur = o3d.geometry.PointCloud()
+    # pcd_median_blur.points = o3d.utility.Vector3dVector(xyz)
+    # pcd_median_blur.colors = o3d.utility.Vector3dVector(rgb)
 
     all_point_clouds = [pcd]
     all_meshs = []
+    dist = 300
 
     # voxel_down_sample
-    voxel_size = 0.5
+    voxel_size = 5
     temp = copy.deepcopy(pcd)
     temp = temp.voxel_down_sample(voxel_size)
-    temp.translate((250, 0, 0))
+    temp.translate((1*dist, 0, 0))
     all_point_clouds.append(temp)
 
     # remove_statistical_outlier
     temp = copy.deepcopy(pcd)
-    temp, ind = temp.remove_statistical_outlier(nb_neighbors=5, std_ratio=0.5)
-    temp.translate((500, 0, 0))
+    temp, ind = temp.remove_statistical_outlier(nb_neighbors=10, std_ratio=0.05)
+    temp.translate((2*dist, 0, 0))
     all_point_clouds.append(temp)
 
     # remove_radius_outlier
     temp = copy.deepcopy(pcd)
     temp, ind = temp.remove_radius_outlier(
-      nb_points=15,   # require at least this many neighbors
+      nb_points=40,   # require at least this many neighbors
       radius=5.0      # mm or world units
     )
-    temp.translate((750, 0, 0))
+    temp.translate((3*dist, 0, 0))
     all_point_clouds.append(temp)
+    
+    # pcd_bilat.translate((0, 250, 0))
+    # all_point_clouds.append(pcd_bilat)
+    # print(f"pcd_bilat: {len(pcd_bilat.points)}")
+    
+    
+    # pcd_median_blur.translate((0, 500, 0))
+    # all_point_clouds.append(pcd_median_blur)
+    # print(f"pcd_median_blur: {len(pcd_median_blur.points)}")
 
-    # estimate_normals then mesh
-    voxel_size = 5
-    temp = copy.deepcopy(pcd)
-    temp.estimate_normals(
-      search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size*2, max_nn=30)
-    )
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-      temp, depth=8
-    )
-    mesh.translate((1000, 250, 0))
-    all_meshs.append(mesh)
+    # # estimate_normals then mesh
+    # voxel_size = 5
+    # temp = copy.deepcopy(pcd)
+    # temp.estimate_normals(
+    #   search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size*2, max_nn=30)
+    # )
+    # mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+    #   temp, depth=8
+    # )
+    # mesh.translate((1000, 250, 0))
+    # all_meshs.append(mesh)
 
-    mesh.compute_vertex_normals()
-    mesh = mesh.filter_smooth_simple(number_of_iterations=5)
-    mesh.compute_vertex_normals()
-    temp = mesh.sample_points_poisson_disk(number_of_points=200000)
-    temp.translate((1000, 0, 0))
-    all_point_clouds.append(temp)
+    # mesh.compute_vertex_normals()
+    # mesh = mesh.filter_smooth_simple(number_of_iterations=5)
+    # mesh.compute_vertex_normals()
+    # temp = mesh.sample_points_poisson_disk(number_of_points=200000)
+    # temp.translate((1000, 0, 0))
+    # all_point_clouds.append(temp)
 
     grid_pcd = makeCharucoGridPointCloud(50)
 
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
     # all_meshs = unaligned_models + aligned_models
     # all_items = all_meshs + all_point_clouds
-    all_items = all_point_clouds + [axis] + all_meshs
+    all_items = all_point_clouds + [pcd, axis] + all_meshs
     o3d.visualization.draw_geometries(all_items)
 
   case 8:
@@ -1626,7 +1665,7 @@ match num:
       models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10)
       for colorstr, color_meshs in models.items():
         for partstr, part in color_meshs.items():
-          mesh, path = part
+          mesh= part
           transform = np.eye(4)
           match colorstr:
             case 'blue':
@@ -1643,7 +1682,7 @@ match num:
             axis_points.append(finger_axis[colorstr][partstr][0]['keypoints'][keypoint_name][0])
             axis_point_colours.append(training_config["keypoint_colors"][keypoint_name])
 
-          print(f"{colorstr} {partstr} reprojection error: {finger_axis[colorstr][partstr][0]['pnp_reprojection_err']}")
+          # print(f"{colorstr} {partstr} reprojection error: {finger_axis[colorstr][partstr][0]['pnp_reprojection_err']}")
 
           # translate
           real_world_coord = np.array(real_world_coord)
@@ -1656,14 +1695,24 @@ match num:
           else:
             mesh.translate((-15, -15, 0))
 
-          transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
-
-          aligned_model = copy.deepcopy(mesh)
-          for transform in transformations:
-            aligned_model = aligned_model.transform(transform)
-          aligned_model.paint_uniform_color([1, 0, 0])
-          aligned_models.append(aligned_model)
-          print(f"{colorstr} {partstr} done")
+          icp_method_count = 0
+          pcd_copies = []
+          for icp_method in ['point', 'plane', 'color']:
+            transformations, model_pcd, rmse = alignment.align_model_to_pointcloud_icp_sel(mesh, pcd, icp_method)
+            aligned_model = copy.deepcopy(mesh)
+            for transform in transformations:
+              aligned_model = aligned_model.transform(transform)
+              aligned_model = aligned_model.translate([icp_method_count*300, 0, 0])
+              
+              pcd_copy = copy.deepcopy(pcd)
+              pcd_copy.translate([icp_method_count*300, 0, 0])
+              pcd_copies.append(pcd_copy)
+              
+            aligned_model.paint_uniform_color([1, 0, 0])
+            aligned_models.append(aligned_model)
+            print(f"{colorstr} {partstr} {icp_method} rmse: {rmse}")
+            
+            icp_method_count += 1
 
       axis_pcd = o3d.geometry.PointCloud()
       axis_pcd.points = o3d.utility.Vector3dVector(np.vstack(axis_points))
@@ -1672,7 +1721,7 @@ match num:
       grid_pcd = makeCharucoGridPointCloud(50)
 
       axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
-      all_items = aligned_models + [pcd, grid_pcd, axis]
+      all_items = aligned_models + pcd_copies + [axis]
       o3d.visualization.draw_geometries(all_items)
 
   case 13:
@@ -1699,24 +1748,26 @@ match num:
     o3d.visualization.draw_geometries(all_items)
     
   case 14:
-    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, flatten=True)
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 11, flatten=True, hard_code_init=True)
     model_pcds = []
     origin = [0, 0, 0]
     for part in models:
       path, mesh = part.values()
       colorstr, part_name = path
       transform = np.eye(4)
+      R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+      mesh.rotate(R, center=origin)
       
       match colorstr:
         case 'blue':
           R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
-          mesh.rotate(R, center=origin)
+          # mesh.rotate(R, center=origin)
           transform  = alignment.create_transformation_matrix(
             translation=[150, 100, -40]
           )
         case 'yellow':
           R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
-          mesh.rotate(R, center=origin)
+          # mesh.rotate(R, center=origin)
           transform  = alignment.create_transformation_matrix(
             translation=[150, 280, -40]
           )
@@ -1734,3 +1785,157 @@ match num:
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
     all_items = model_pcds + [axis]
     o3d.visualization.draw_geometries(all_items)
+
+  case 15:
+    CC = cc(SQUARE_LENGTH=40, MARKER_LENGTH=20, SQUARES_VERTICALLY=7, SQUARES_HORIZONTALLY=10)
+
+    device_transforms = GetAvgDeviceRvecTvecs()
+
+    whole_finger_training_config = {}
+    with open(FINGER_WHOLE_CONFIG_FILE) as json_file:
+      whole_finger_training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in whole_finger_training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    whole_finger_seg_cfg = get_cfg()
+    whole_finger_seg_cfg.merge_from_file(model_zoo.get_config_file("COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"))
+    whole_finger_seg_cfg.merge_from_file(RBG_VAL_CONFIG_PATH)
+    whole_finger_seg_custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).thing_classes = ["Blue", "Gray", "Red", "Yellow"]
+    metadata = MetadataCatalog.get(merged_name)
+    class_names = metadata.thing_classes
+
+    device_alignment_transforms = getDeviceAlignmentTransformation(realsense_camera, device_transforms)
+
+    print(device_alignment_transforms)
+
+    xyz, rgb, device_masks = getInstanceSegmentedPointCloud(whole_finger_seg_cfg, merged_name , 3, device_alignment_transforms, True)
+    xyz = np.vstack(xyz)
+    rgb = np.vstack(rgb)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(xyz)
+    pcd.colors = o3d.utility.Vector3dVector(rgb)
+    voxel_size = 0.5
+    pcd = pcd.voxel_down_sample(voxel_size)
+    pcd, ind = pcd.remove_statistical_outlier(nb_neighbors=50, std_ratio=2)
+
+    training_config = {}
+    with open(FINGER_KEYPOINT_CONFIG_FILE) as json_file:
+      training_config = json.load(json_file)
+
+    dataset_names = []
+    merged_name = ""
+    for dataset in training_config["datasets"]:
+      dataset_names.append(dataset["name"])
+    merged_name = "+".join(dataset_names)
+
+    keypoints_cfg = get_cfg()
+    keypoints_cfg.merge_from_file(model_zoo.get_config_file("COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml"))
+    keypoints_cfg.merge_from_file(FINGER_KEYPOINT_AXIS_VAL_CONFIG_PATH)
+
+    is_depth = len(keypoints_cfg.MODEL.PIXEL_MEAN) == 4
+
+    custom_metadata = MetadataCatalog.get(merged_name)
+    MetadataCatalog.get(merged_name).keypoint_names = training_config["keypoint_names"]
+    MetadataCatalog.get(merged_name).keypoint_flip_map = [tuple(training_config["keypoint_flip_map"])]
+    MetadataCatalog.get(merged_name).thing_classes = training_config["thing_classes"]
+
+    if len(training_config.keys()) > 0:
+      finger_axis = defaultdict(
+        lambda: defaultdict(list)
+      )
+
+      num_detected = 0
+      while(num_detected < 6):
+        all_frames = realsense_camera.get_frames()
+
+        num_detected = 0
+        for serial, frame in all_frames.items():
+          if serial not in ["211422061480", "211422062075"]: continue
+          detected_axis, num_detected, part_list = getJointAxisKeypoints(keypoints_cfg, frame, merged_name, realsense_camera, serial, training_config["axis_dimensions"], device_transforms)
+
+          # filter parts into their respective colors/segmentation classes
+          for part in part_list:
+            for color, mask in device_masks[serial].items():
+              keypoint_x, keypoint_y = part['center_pixel_coord'][0], part['center_pixel_coord'][1]
+              if helpers.has_overlap(mask, keypoint_x, keypoint_y, 10):
+                finger_axis[color.lower()][part["name"]].append(part)
+
+      for color, parts in finger_axis.items():
+        print(f"{color}:")
+        for part_name, part in parts.items():
+          print(f"    {part_name}")
+
+      unaligned_models = []
+      aligned_models = []
+      axis_points = []
+      axis_point_colours = []
+      model_axis = []
+      origin = [0, 0, 0]
+      color_count = 0
+      models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10)
+      
+      for colorstr, color_meshs in models.items():
+        for partstr, part in color_meshs.items():
+          mesh= part
+          transform = np.eye(4)
+          match colorstr:
+            case 'blue':
+              R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+              mesh.rotate(R, center=origin)
+            case 'yellow':
+              R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+              mesh.rotate(R, center=origin)
+          if not (finger_axis[colorstr] and finger_axis[colorstr][partstr]): continue
+          real_world_coord = finger_axis[colorstr][partstr][0]['keypoints']['center'][0]
+          unaligned_models.append(mesh)
+
+          for keypoint_name in training_config["keypoint_names"]:
+            axis_points.append(finger_axis[colorstr][partstr][0]['keypoints'][keypoint_name][0])
+            axis_point_colours.append(training_config["keypoint_colors"][keypoint_name])
+
+          # print(f"{colorstr} {partstr} reprojection error: {finger_axis[colorstr][partstr][0]['pnp_reprojection_err']}")
+
+          # translate
+          real_world_coord = np.array(real_world_coord)
+          current_center = mesh.get_center()
+          translation = real_world_coord - current_center
+          mesh.translate(translation)
+          transform = None
+          if colorstr == "blue" or colorstr == "gray":
+            mesh.translate((15, 15, 0))
+          else:
+            mesh.translate((-15, -15, 0))
+
+          icp_method_count = 0
+          pcd_copies = []
+          for icp_method in ['point', 'plane', 'color']:
+            transformations, model_pcd, rmse = alignment.align_model_to_pointcloud_icp_sel(mesh, pcd, icp_method)
+            aligned_model = copy.deepcopy(mesh)
+            for transform in transformations:
+              aligned_model = aligned_model.transform(transform)
+              aligned_model = aligned_model.translate([icp_method_count*300, 0, 0])
+              
+              pcd_copy = copy.deepcopy(pcd)
+              pcd_copy.translate([icp_method_count*300, 0, 0])
+              pcd_copies.append(pcd_copy)
+              
+            aligned_model.paint_uniform_color([1, 0, 0])
+            aligned_models.append(aligned_model)
+            print(f"{colorstr} {partstr} {icp_method} rmse: {rmse}")
+            
+            icp_method_count += 1
+
+      axis_pcd = o3d.geometry.PointCloud()
+      axis_pcd.points = o3d.utility.Vector3dVector(np.vstack(axis_points))
+      axis_pcd.colors = o3d.utility.Vector3dVector(np.vstack(axis_point_colours))
+
+      grid_pcd = makeCharucoGridPointCloud(50)
+
+      axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+      all_items = aligned_models + pcd_copies + [axis]
+      o3d.visualization.draw_geometries(all_items)
