@@ -12,11 +12,12 @@ from datetime import timedelta
 from cares_lib.dynamixel.Servo import Servo
 from cares_lib.dynamixel.Servo import addresses
 import dynamixel_sdk as dxl
-import math
+import math, copy
 from collections import deque
 import threading
 import queue
 from collections import defaultdict
+from scipy.spatial.transform import Rotation as Rot
 
 FINGER_WHOLE_CONFIG_FILE = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/finger_whole_training_setup.json"
 RBG_VAL_CONFIG_PATH = "/home/anyone/Documents/masters/object_detection/configs/fingers_whole/rgb_val.yaml"
@@ -27,7 +28,7 @@ FINGER_SEG_MODELS_PATH = "/home/anyone/Documents/masters/object_detection/3d_mod
 SIM_EUCLIDEAN_DIST_JSON_KEY = "simulation"
 DETECTION_EUCLIDEAN_DIST_JSON_KEY = "detected"
 
-EUCLIDEAN_DIST_PATH = "/home/anyone/Documents/masters/object_detection/euclidean_dist_data4.json"
+EUCLIDEAN_DIST_PATH = "/home/anyone/Documents/masters/object_detection/euclidean_dist_and_z_rot_4.json"
 
 # ---------- lengths (mm) ----------
 L_val = 43.5
@@ -138,7 +139,7 @@ class Finger:
     return mid_dist, bot_dist
 
 # ---------- Dynamixel setup ----------
-PORT_NAME = "/dev/ttyUSB0"
+PORT_NAME = "/dev/ttyUSB1"
 DYNAMIXEL_MODEL_NAMES = {
   350: "XL-320", 1190: "XL330-M077-T", 1220: "XC330-T288-T",
   1060: "XL430-W250-T", 1020: "XM430-W350", 320: "MX-106",
@@ -227,16 +228,49 @@ def getRandomFingerJointAngles(min_vals=[1798, 2048, 2100], max_vals=[2298, 2400
     rand_joint_angles.append(offset_angle)
   return rand_joint_angles
 
+# def joint_rotation_deviation(rotation_dict, ):
+#   match part:
+#     case 'top':
+      
+#     case 'mid':
+#     case 'bot':
+      
+  
+
 def getTransformEuclideanDist(transform, joint_path):
   # re-organise transforms into color groups
   grouped_transforms = defaultdict(list)
   base_part_name = 'top'
+  axes = []
+  z_rotations = defaultdict(lambda:defaultdict())
   for trans, path in zip(transform, joint_path):
     color, part = path
+    after_icp_trans, before_icp_trans = trans
     grouped_transforms[color].append({
       "part_name": part,
-      "trans": trans,
+      "trans": after_icp_trans,
     })
+    
+    T_relative = invert_transform(before_icp_trans) @ after_icp_trans
+    
+    R_icp = T_relative[:3, :3]
+    print(R_icp)
+    r = Rot.from_matrix(R_icp)
+    rotvec = r.as_rotvec()          # radians
+    rotvec_deg = np.degrees(rotvec)
+    
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    r = after_icp_trans[:3, :3]
+    t = after_icp_trans[:3, 3]
+    axis.rotate(r, center=(0,0,0))
+    axis.translate(t)
+    axes.append(axis)
+
+    print(path)
+    print(f"rotation about local X: {rotvec_deg[0]}")
+    print(f"rotation about local Y: {rotvec_deg[1]}")
+    print(f"rotation about local Z: {rotvec_deg[2]}")
+    z_rotations[color][part] = rotvec_deg[2]
 
   points_data = []
   lines_data = []
@@ -265,11 +299,22 @@ def getTransformEuclideanDist(transform, joint_path):
 
     euclidean_dists = helpers.euclidean_distance_between_3d_points(base_pos, other_poses)
     detected_euc_dists[color] = euclidean_dists
+    curr_base = len(points_data)
 
-  return detected_euc_dists, points_data, lines_data
+  return detected_euc_dists, points_data, lines_data, z_rotations, axes
 
 def vector_to_tuple(v):
   return (v.x, v.y, v.z)
+
+
+def invert_transform(T):
+  R = T[:3, :3]
+  t = T[:3, 3]
+
+  T_inv = np.eye(4)
+  T_inv[:3, :3] = R.T
+  T_inv[:3, 3] = -R.T @ t
+  return T_inv
 
 # ---------- Non-blocking visualization ----------
 class Open3DVisualizer:
@@ -319,7 +364,46 @@ class Open3DVisualizer:
   def stop(self):
     self.running = False
     self.thread.join(timeout=1.0)
+    
+def draw_spheres(points, colors=None, radius=5, resolution=20, show=True):
+  """
+  Draw colored spheres at the given 3D points.
 
+  Args:
+    points: (N,3) array-like of xyz coordinates.
+    colors: None or (N,3) array-like of RGB floats in [0,1] (one color per point).
+      If None, spheres will be blue.
+    radius: sphere radius (float).
+    resolution: sphere mesh resolution (the higher, the smoother).
+    show: if True, call o3d.visualization.draw_geometries at the end.
+
+  Returns:
+    List of TriangleMesh objects (one mesh per sphere).
+  """
+  points = np.asarray(points)
+  assert points.ndim == 2 and points.shape[1] == 3
+
+  if colors is None:
+    colors = np.tile(np.array([0.0, 0.5, 1.0], dtype=float), (points.shape[0], 1))
+  else:
+    colors = np.asarray(colors)
+    assert colors.shape[0] == points.shape[0] and colors.shape[1] == 3
+
+  # create a base sphere mesh once
+  base = o3d.geometry.TriangleMesh.create_sphere(radius=radius, resolution=resolution)
+  base.compute_vertex_normals()
+
+  meshes = []
+  for p, c in zip(points, colors):
+    m = copy.deepcopy(base)      # clone the base sphere
+    m.translate(p)               # move to the point
+    m.paint_uniform_color(c.tolist())
+    meshes.append(m)
+
+  if show:
+    o3d.visualization.draw_geometries(meshes)
+
+  return meshes
 # ---------- main ----------
 if __name__ == "__main__":
   # Setup hardware
@@ -413,14 +497,54 @@ if __name__ == "__main__":
       # Get transforms (this is the potentially slow operation)
       start_time = time.time()
       transforms, aligned_models, pcd, joint_paths = ICPFittingObj.get_joint_transforms()
+      transforms_default, aligned_models_default, pcd_default, joint_paths_default = ICPFittingObj.get_joint_transforms_default()
+      pcd_default.translate([300, 0, 0])
+      aligned_models_default = [model.translate([300, 0 ,0]) for model in aligned_models_default]
+      
       duration = time.time() - start_time
       print(f"Transform calculation took: {duration:.2f}s")
-      detected_euc_dist, points_data, lines_data = getTransformEuclideanDist(transforms, joint_paths)
+      
+      # coords = np.array([t[:3, 3] for t in transforms])
+      # print("coords", coords)
+      # N = len(coords)
+      # colors = [
+      #   [i / (N - 1),        # R goes 0 → 1
+      #   0,                 
+      #   1 - i / (N - 1)]    # B goes 1 → 0
+      #   for i in range(N)
+      # ]
+      # medial_rgb = o3d.utility.Vector3dVector(colors)
+      # all_medial_meshs = draw_spheres(coords, medial_rgb, show=False, radius=5)
+      
+      # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+      # all_items = aligned_models + all_medial_meshs + [pcd, axis]
+      # o3d.visualization.draw_geometries(all_items)
+      
+      detected_euc_dist, points_data, lines_data, z_rot, axes = getTransformEuclideanDist(transforms, joint_paths)
       print(f"DETECTED:\n{detected_euc_dist}\n\n")
+      detected_data = {
+        'dists': detected_euc_dist,
+        'z_rotations': z_rot,
+      }
+      
+      points_data = np.array(points_data)
+      lines_data = np.array(lines_data)
+
+      test_point_cloud = o3d.geometry.PointCloud()
+      test_point_cloud.points = o3d.utility.Vector3dVector(points_data)
+      test_point_cloud.colors = o3d.utility.Vector3dVector([[0, 0, 1] for _ in range(len(points_data))]) # Blue points
+
+      # 2. Plotting Lines
+      line_colors = [[1, 0, 0] for _ in range(len(lines_data))] # Red lines
+
+      line_set = o3d.geometry.LineSet()
+      line_set.points = o3d.utility.Vector3dVector(points_data)
+      line_set.lines = o3d.utility.Vector2iVector(lines_data)
+      line_set.colors = o3d.utility.Vector3dVector(line_colors)
 
       combined_euc_dist_obj = {
         SIM_EUCLIDEAN_DIST_JSON_KEY: sim_euc_dist,
-        DETECTION_EUCLIDEAN_DIST_JSON_KEY: detected_euc_dist,
+        DETECTION_EUCLIDEAN_DIST_JSON_KEY: detected_data,
       }
       saved_euc_dists.append(combined_euc_dist_obj)
       try:
@@ -431,7 +555,10 @@ if __name__ == "__main__":
         print(f"Error writing to file: {e}")
 
       # Queue visualization (non-blocking)
-      visualizer.show(transforms, aligned_models, pcd)
+      # visualizer.show(transforms, aligned_models, pcd)
+      axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+      all_items = aligned_models + aligned_models_default + axes + [pcd, pcd_default, axis] + [test_point_cloud, line_set]
+      o3d.visualization.draw_geometries(all_items)
       
       # Small delay between iterations
       time.sleep(0.5)

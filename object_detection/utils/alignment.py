@@ -141,7 +141,7 @@ def create_transformation_matrix(
   
   return transform
 
-def GetFingerModelsFromDir(DIR: str, scale:float = 10.5, turn_to_pcd:bool = False, flatten:bool = False):
+def GetFingerModelsFromDir(DIR: str, scale:float = 10.5, turn_to_pcd:bool = False, flatten:bool = False, hard_code_init:bool = False):
   origin = [0, 0, 0]
   models = defaultdict(dict) if not flatten else []
   for model_entry in os.scandir(DIR):
@@ -156,8 +156,10 @@ def GetFingerModelsFromDir(DIR: str, scale:float = 10.5, turn_to_pcd:bool = Fals
       mesh.scale(scale, center=origin)
 
       center = mesh.get_center()
-      translation_vector = -center + getPartOffsetTranslation(part)
-      mesh.translate(translation_vector)
+      print(part)
+      if not hard_code_init:
+        translation_vector = -center + getPartOffsetTranslation(part)
+        mesh.translate(translation_vector)
 
       if turn_to_pcd: mesh = mesh.sample_points_uniformly(number_of_points=5000)
 
@@ -219,6 +221,98 @@ def align_model_to_pointcloud_icp(model_mesh, target_pointcloud, use_point_to_pl
   model_pcd.paint_uniform_color([1, 0, 0])
   return transforms, model_pcd
 
+def align_model_to_pointcloud_icp_sel(
+    model_mesh,
+    target_pointcloud,
+    icp_method='point',
+    initial_translate=None,
+    voxel_size=2
+):
+    import copy
+    import numpy as np
+    import open3d as o3d
+
+    target_pcd = copy.deepcopy(target_pointcloud)
+
+    # Convert mesh → point cloud if needed
+    if isinstance(model_mesh, o3d.geometry.TriangleMesh):
+        model_pcd = model_mesh.sample_points_uniformly(number_of_points=8000)
+    else:
+        model_pcd = copy.deepcopy(model_mesh)
+
+    # Optional initial translation
+    if initial_translate is not None:
+        translation = initial_translate - model_pcd.get_center()
+        model_pcd.translate(translation)
+
+    # Estimate normals if needed
+    def ensure_normals(pcd):
+        if not pcd.has_normals():
+            pcd.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(
+                    radius=2.5 * voxel_size,
+                    max_nn=30
+                )
+            )
+
+    distance_threshold = 5.0
+    init = np.eye(4)
+
+    transformations = []
+    rmse_arr =[]
+    # ---------------- ICP MODES ----------------
+
+    if icp_method == 'point':
+        reg = o3d.pipelines.registration.registration_icp(
+            model_pcd,
+            target_pcd,
+            distance_threshold,
+            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+            criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
+        )
+
+    elif icp_method == 'plane':
+        ensure_normals(model_pcd)
+        ensure_normals(target_pcd)
+
+        reg = o3d.pipelines.registration.registration_icp(
+            model_pcd,
+            target_pcd,
+            distance_threshold,
+            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+            criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
+        )
+
+    elif icp_method == 'color':
+        ensure_normals(model_pcd)
+        ensure_normals(target_pcd)
+
+        if not model_pcd.has_colors() or not target_pcd.has_colors():
+            raise ValueError("Color ICP requires both point clouds to have colors.")
+
+        reg = o3d.pipelines.registration.registration_colored_icp(
+            model_pcd,
+            target_pcd,
+            voxel_size,              # max correspondence distance
+            estimation_method=o3d.pipelines.registration.TransformationEstimationForColoredICP(
+                lambda_geometric=0.968
+            ),
+            criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+                max_iteration=100
+            )
+        )
+
+    else:
+        raise ValueError(f"Unknown icp_method: {icp_method}")
+
+    # Apply transform
+    model_pcd.transform(reg.transformation)
+    model_pcd.paint_uniform_color([1, 0, 0])
+    transformations.append(reg.transformation)
+    rmse_arr.append(reg.inlier_rmse)
+    
+    return transformations, model_pcd, rmse_arr
+
 def getPartOffsetTranslation(part, isInt = False):
   part_adjustment_translation = [0, 0, 0]
   match part:
@@ -227,37 +321,88 @@ def getPartOffsetTranslation(part, isInt = False):
     case "mid":
       part_adjustment_translation = -13 if isInt else [0, 3, -13]
     case "bot":
+      part_adjustment_translation = -38 if isInt else [0, 0, -38]
+  
+  return part_adjustment_translation
+
+def getPartOffsetTranslation_default(part, isInt = False):
+  part_adjustment_translation = [0, 0, 0]
+  match part:
+    case "top":
+      part_adjustment_translation = -13 if isInt else [0, 3, -13]
+    case "mid":
+      part_adjustment_translation = 35 if isInt else [0, 5, 35]
+    case "bot":
+      # part_adjustment_translation = -42 if isInt else [0, 0, -42]
       part_adjustment_translation = -42 if isInt else [0, 0, -42]
   
   return part_adjustment_translation
 
-def joint_icp_alignment(source_pcd, target_pcd, name_arr, initial_translate=None):
+# def joint_icp_alignment(source_pcd, target_pcd, name_arr, initial_translate=None):
+#   method = o3d.pipelines.registration.TransformationEstimationPointToPoint()
+#   # Apply initial transformation if provided
+#   color, part = name_arr
+#   if initial_translate is not None:
+#     current_center = source_pcd.get_center()
+#     translation = initial_translate - current_center
+#     source_pcd.translate(translation)
+#   # source_pcd.paint_uniform_color([1, 0, 0])
+#   # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+#   # all_items = [target_pcd, axis, source_pcd]
+#   # o3d.visualization.draw_geometries(all_items)
+#   # ICP registration
+#   distance_threshold = 5  # Distance threshold
+#   reg_p2p = o3d.pipelines.registration.registration_icp(
+#     source_pcd, target_pcd, distance_threshold,
+#     estimation_method=method,
+#     criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
+#   )
+#   if initial_translate is not None:
+#     T_init = np.eye(4)
+#     T_init[:3, 3] = translation
+#   else:
+#     T_init = np.eye(4)
+
+#   transforms = reg_p2p.transformation @ T_init
+#   transforms_copy = copy.deepcopy(transforms)
+#   source_pcd.transform(reg_p2p.transformation)
+
+#   source_pcd.paint_uniform_color([1, 0, 0])
+#   return transforms_copy, source_pcd, name_arr
+
+def joint_icp_alignment(source_pcd, target_pcd, name_arr, initial_transform=None):
   method = o3d.pipelines.registration.TransformationEstimationPointToPoint()
-  # Apply initial transformation if provided
-  color, part = name_arr
-  if initial_translate is not None:
-    current_center = source_pcd.get_center()
-    translation = initial_translate - current_center
-    source_pcd.translate(translation)
-  # ICP registration
-  distance_threshold = 5  # Distance threshold
+    
+  # Default to identity if no init given
+  if initial_transform is None:
+    initial_transform = np.eye(4)
+    
+  # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+  # source_pcd_copy = copy.deepcopy(source_pcd)
+  # source_pcd_copy.transform(initial_transform)
+  # all_items = [target_pcd, axis, source_pcd_copy]
+  # o3d.visualization.draw_geometries(all_items)
+
+  distance_threshold = 5
+
   reg_p2p = o3d.pipelines.registration.registration_icp(
-    source_pcd, target_pcd, distance_threshold,
+    source_pcd,
+    target_pcd,
+    distance_threshold,
+    init=initial_transform,
     estimation_method=method,
-    criteria = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100)
+    criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+      max_iteration=100
+    )
   )
-  if initial_translate is not None:
-    T_init = np.eye(4)
-    T_init[:3, 3] = translation
-  else:
-    T_init = np.eye(4)
 
-  transforms = reg_p2p.transformation @ T_init
-  transforms_copy = copy.deepcopy(transforms)
-  source_pcd.transform(reg_p2p.transformation)
-
-  source_pcd.paint_uniform_color([1, 0, 0])
-  return transforms_copy, source_pcd, name_arr
+  # Apply final transform for visualization
+  source_pcd_aligned = copy.deepcopy(source_pcd)
+  source_pcd_aligned.transform(reg_p2p.transformation)
+  source_pcd_aligned.paint_uniform_color([1, 0, 0])
+  
+  transform = copy.deepcopy(reg_p2p.transformation)
+  return transform, source_pcd_aligned, name_arr
 
 def getConstrainedTranformation(source_pcd: o3d.geometry.PointCloud,  target_pcd: o3d.geometry.PointCloud, color: str, part: str, icp_res):
   source_points = np.asarray(source_pcd.points)

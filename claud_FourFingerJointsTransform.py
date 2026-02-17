@@ -9,6 +9,7 @@ from detectron2.data import MetadataCatalog
 from detectron2.modeling import build_model
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.data import transforms as T
+from functools import reduce
 
 sys.path.insert(0, '/home/anyone/Documents/masters')
 from cares_lib.vision.STagDetector import STagDetector
@@ -98,14 +99,14 @@ class FourFingerJointsTransform():
     self.alignment_transforms = getDeviceAlignmentTransformation(self.device_pcds)
 
   def init_models(self):
-    models = alignment.GetFingerModelsFromDir(self.finger_models_dir, 11, True, True)
+    models = alignment.GetFingerModelsFromDir(self.finger_models_dir, 10, True, True)
     origin = [0, 0, 0]
     for model_obj in models:
       model = model_obj['model']
       color, part = model_obj['path']
-      if color in ['blue', 'yellow']:
-        R = model.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
-        model.rotate(R, center=origin)
+      # if color in ['blue', 'yellow']:
+      R = model.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+      model.rotate(R, center=origin)
     self.models = models
 
   def initialize(self):
@@ -198,21 +199,38 @@ class FourFingerJointsTransform():
         print(f"Skipping {color}/{part} - not detected in keypoints")
         continue
       center_point = finger_axis[color][part][0]['keypoints']['center'][0]
-      if color in ["blue", "gray"]:
-        center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
-      else:
-        center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
+      
+      match color:
+        case 'blue':
+          init_transform = make_z_rotation(0)
+          center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
+        case 'red':
+          init_transform = make_z_rotation(90)
+          center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
+        case 'yellow':
+          init_transform = make_z_rotation(180)
+          center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
+        case 'gray':
+          init_transform = make_z_rotation(270)
+          center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
+      init_transform[:3, 3] = np.array(center_point) - model_obj['model'].get_center()
+      # if color in ["blue", "gray"]:
+      #   center_point = tuple(p + t for p, t in zip(center_point, (15, 15, 0)))
+      # else:
+      #   center_point = tuple(p + t for p, t in zip(center_point, (-15, -15, 0)))
       
       # Process ICP sequentially - use deep copy of model to avoid mutation
-      import copy
       model_copy = copy.deepcopy(model_obj['model'])
-      
       transform, aligned_model, path = alignment.joint_icp_alignment(
-        model_copy, pcd, model_obj['path'], center_point
+        model_copy, pcd, model_obj['path'], init_transform
       )
-      transforms_list.append(copy.deepcopy(transform))
+      transforms_list.append([copy.deepcopy(transform), init_transform])
       aligned_models.append(aligned_model)
       joint_path_list.append(path)
+      
+    # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+    # all_items = aligned_models + [pcd, axis]
+    # o3d.visualization.draw_geometries(all_items)
 
     end_time = time.time()
     duration = end_time - start_time
@@ -220,7 +238,66 @@ class FourFingerJointsTransform():
     print(f"Successfully aligned {len(transforms_list)} finger segments")
 
     return transforms_list, aligned_models, pcd, joint_path_list
+  
+  def get_joint_transforms_default(self):
+    # pcd = sum(self.device_pcds.values())
+    pcd = reduce(lambda x, y: x + y, self.device_pcds.values())
+    min_bound = np.array([30, 60, -180])
+    max_bound = np.array([250, 320, -10])
+    aabb = o3d.geometry.AxisAlignedBoundingBox(min_bound, max_bound)
+    pcd = pcd.crop(aabb)
+    
+    models = alignment.GetFingerModelsFromDir("/home/anyone/Documents/masters/object_detection/3d_models/finger/fingers_ply", 10, flatten=True, hard_code_init=True)
+    origin = [0, 0, 0]
+    # models_copy = [mesh_obj['model'].sample_points_uniformly(number_of_points=8000) for mesh_obj in models]
+    # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+    # all_items = models_copy + [pcd, axis]
+    # o3d.visualization.draw_geometries(all_items)
+    
+    aligned_models = []
+    transforms_list = []
+    joint_path_list = []
+    for part in models:
+      path, mesh = part.values()
+      import_transform= np.eye(4)
+      import_transform[:3, 3] = mesh.get_center()
+      R = mesh.get_rotation_matrix_from_xyz((0, 0, np.pi/2))
+      mesh.rotate(R, center=origin)
+      
+      colorstr, part_name = path
+      init_transform = np.eye(4)
+      
+      match colorstr:
+        case 'blue':
+          init_transform = make_z_rotation(0)
+          init_transform[:3, 3] = np.array([130, 100, -10])
+        case 'red':
+          init_transform = make_z_rotation(90)
+          init_transform[:3, 3] = np.array([220, 200, -10])
+        case 'yellow':
+          init_transform = make_z_rotation(180)
+          init_transform[:3, 3] = np.array([130, 280, -10])
+        case 'gray':
+          init_transform = make_z_rotation(270)
+          init_transform[:3, 3] = np.array([50, 200, -10])
+      # mesh.transform(init_transform)
+      
+      model_copy = copy.deepcopy(mesh)
+      model_copy = model_copy.sample_points_uniformly(number_of_points=8000)
+      # transformations, model_pcd = alignment.align_model_to_pointcloud_icp(mesh, pcd)
+      transform, aligned_model, path = alignment.joint_icp_alignment(
+        model_copy, pcd, path, init_transform
+      )
+      
+      transforms_list.append([transform @ import_transform, init_transform @ import_transform])
+      aligned_models.append(aligned_model)
+      joint_path_list.append(path)
 
+    # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=40)
+    # all_items = aligned_models + [pcd, axis]
+    # o3d.visualization.draw_geometries(all_items)
+  
+    return transforms_list, aligned_models, pcd, joint_path_list
 
 def GetAvgDeviceRvecTvecs(realsense_obj, charuco_obj, num_avg: int = 10):
   device_transforms = {}
@@ -589,3 +666,14 @@ def getDeviceAlignmentTransformation(device_pcds, with_color_icp: bool = False) 
     count += 1
 
   return transforms
+
+def make_z_rotation(deg):
+  theta = np.deg2rad(deg)
+  R = np.array([
+    [np.cos(theta), -np.sin(theta), 0],
+    [np.sin(theta),  np.cos(theta), 0],
+    [0,              0,             1]
+  ])
+  T = np.eye(4)
+  T[:3, :3] = R
+  return T
