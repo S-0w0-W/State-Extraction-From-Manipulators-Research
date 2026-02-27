@@ -400,7 +400,8 @@ options = [
   "model fitting with filters",
   "transform using axis detection",
   "test icp on captured pointclouds",
-  "fit model with pointcloud icp transforms"
+  "fit model with pointcloud icp transforms",
+  "fit plane and error",
 ]
 display_message = "Select process to run:\n"
 for index, option in enumerate(options):
@@ -1671,3 +1672,130 @@ match num:
       axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
       all_items = aligned_models + [pcd, grid_pcd, axis]
       o3d.visualization.draw_geometries(all_items)
+
+  case 13:
+    world_coords = np.empty((0, 3), dtype=np.float32)
+    colors = np.empty((0, 3), dtype=np.float32)
+    frames = realsense_camera.get_frames()
+    str = ''
+    for serial, frame_obj in frames.items():
+      color_image = frame_obj["color_image"]
+      depth_image = frame_obj["depth_image"]
+      
+      camera_matrix = realsense_camera.devices[serial][realsense_camera.CAMERA_MATRIX_KEY]
+      distortion_coeff = realsense_camera.devices[serial][realsense_camera.DISTORTION_COEFFS_KEY]
+      print(f"cam {serial}: camera_matrix: {camera_matrix}")
+      print(f"cam {serial}: distortion_coeff: {distortion_coeff}")
+
+      h, w = depth_image.shape
+      xx, yy = np.meshgrid(np.arange(w), np.arange(h))
+      depth = depth_image.flatten()
+
+      # Filter out invalid depth (e.g., 0)
+      valid = depth < 500
+      xx = xx.flatten()[valid]
+      yy = yy.flatten()[valid]
+      depth = depth[valid]
+
+      pixel_coords = np.stack([xx, yy], axis=1)
+      world_coords = p2w.pixel_to_cam(pixel_coords, depth, camera_matrix)
+      world_coords = world_coords.T
+      print("cam_coords shape:", world_coords.shape)
+
+      # world_coords = np.vstack([world_coords, world_coords_curr])
+      colors_curr = color_image[yy, xx][:, [2, 1, 0]].astype(np.float32) / 255.0
+      colors = np.vstack([colors, colors_curr])
+      print("color shape:", colors.shape)
+
+    cv2.waitKey(0)
+
+    world_coords = np.column_stack((world_coords, colors))
+    world_coords = helpers.FilterDistance(world_coords, upper_bound=[380, 130, 500], lower_bound=[-20, -500, 0])
+    
+    world_coords, colors = np.split(world_coords, [3], axis=1)
+    world_coords = np.vstack(world_coords)
+    colors = np.vstack(colors)
+    
+    def fit_plane(points):
+      points = np.asarray(points)
+      A = np.column_stack((points[:, 0], points[:, 1], np.ones(len(points))))
+      B = -points[:, 2]
+      coeffs, _, _, _ = np.linalg.lstsq(A, B, rcond=None)
+      a, b, c = coeffs
+      return np.array([a, b, 1.0, c])
+
+
+    def point_to_plane_distance(plane, points):
+      A, B, C, D = plane
+      points = np.asarray(points)
+      num = np.abs(A * points[:, 0] + B * points[:, 1] + C * points[:, 2] + D)
+      denom = np.sqrt(A * A + B * B + C * C)
+      return num / denom  # mm if inputs are mm
+
+
+    def create_plane_mesh(plane, points, size=1.2, resolution=50):
+      """
+      Create an Open3D mesh representing the fitted plane.
+      plane: (A, B, C, D)
+      points: Nx3 array used to determine plane extent
+      size: scale factor relative to point cloud bounds
+      resolution: grid resolution
+      """
+      A, B, C, D = plane
+
+      # Compute bounding box of the point cloud
+      min_bound = points.min(axis=0)
+      max_bound = points.max(axis=0)
+      center = (min_bound + max_bound) / 2
+      extent = (max_bound - min_bound) * size
+
+      # Create grid in XY plane
+      x = np.linspace(center[0] - extent[0] / 2, center[0] + extent[0] / 2, resolution)
+      y = np.linspace(center[1] - extent[1] / 2, center[1] + extent[1] / 2, resolution)
+      xx, yy = np.meshgrid(x, y)
+
+      # Solve plane equation for Z
+      zz = (-A * xx - B * yy - D) / C
+
+      # Stack into vertices
+      vertices = np.stack([xx.flatten(), yy.flatten(), zz.flatten()], axis=1)
+
+      # Create triangle indices
+      triangles = []
+      for i in range(resolution - 1):
+        for j in range(resolution - 1):
+          idx = i * resolution + j
+          triangles.append([idx, idx + 1, idx + resolution])
+          triangles.append([idx + 1, idx + resolution + 1, idx + resolution])
+
+      # Build mesh
+      mesh = o3d.geometry.TriangleMesh()
+      mesh.vertices = o3d.utility.Vector3dVector(vertices)
+      mesh.triangles = o3d.utility.Vector3iVector(triangles)
+      mesh.paint_uniform_color([0.8, 0.2, 0.2])  # red plane
+      mesh.compute_vertex_normals()
+      return mesh
+
+    world_coords = helpers.FilterDistance(world_coords, upper_bound=[380, 130, 500], lower_bound=[-20, -500, 200])
+    plane = fit_plane(world_coords)
+    errors = point_to_plane_distance(plane, world_coords)
+    
+    mean_err = np.mean(errors)
+    rmse = np.sqrt(np.mean(errors**2))
+    max_err = np.max(errors)
+    std_dev = np.std(errors)
+
+    print(f"Mean error (mm): {mean_err:.3f}")
+    print(f"RMSE (mm): {rmse:.3f}")
+    print(f"Std dev (mm): {std_dev:.3f}")
+    print(f"Max error (mm): {max_err:.3f}")
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(world_coords)
+    pcd.colors = o3d.utility.Vector3dVector(colors)
+
+    axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=10)
+    plane_mesh = create_plane_mesh(plane, world_coords)
+
+    o3d.visualization.draw_geometries([pcd, plane_mesh, axis])
+        

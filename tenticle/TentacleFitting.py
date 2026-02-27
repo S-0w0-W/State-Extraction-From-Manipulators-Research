@@ -369,7 +369,7 @@ class TentacleFitting():
       squared_errors = np.sum((resample_1 - resample_2) ** 2, axis=1)
       rmse = np.sqrt(np.mean(squared_errors))
       
-      compare_res[f"{serial_1}-{serial_2}"] = (rmse, [resample_1, resample_2])
+      compare_res[f"{serial_1}-{serial_2}"] = (rmse, [resample_1, resample_2], length_lim)
     
     return compare_res
   

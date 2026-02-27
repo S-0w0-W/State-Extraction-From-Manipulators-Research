@@ -2,7 +2,7 @@
 {
     "gripper_type": 0,
     "gripper_id": 0,
-    "device_name": "/dev/ttyUSB1",
+    "device_name": "/dev/ttyUSB0",
     "baudrate": 1000000,
     "servo_type":  "XL430-W250-T",
     "action_type": "position",

@@ -11,7 +11,8 @@ import copy
 from pathlib import Path
 from skimage.morphology import medial_axis
 from scipy.optimize import curve_fit
-from scipy.interpolate import splprep, splev, make_lsq_spline, BSpline
+from scipy.interpolate import splprep, splev, make_lsq_spline, BSpline, interp1d
+from scipy.signal import find_peaks
 from itertools import combinations
 import queue
 import threading
@@ -23,8 +24,8 @@ from TentacleFitting import TentacleFitting as TF
 from TentacleFitter_claud import TentacleCurveFitter
 
 def GetRandTentaclePoses(Gripper, min_offset = 0, max_offset = 0):
-  print(Gripper.min_values)
-  print(Gripper.max_values)
+  print(f"max values: {Gripper.min_values}")
+  print(f"min values: {Gripper.max_values}")
   lower_ranges = np.array(Gripper.min_values) + max_offset
   upper_ranges = np.maximum(np.array(Gripper.max_values) - min_offset, lower_ranges)
 
@@ -37,8 +38,15 @@ def GetRandTentaclePoses(Gripper, min_offset = 0, max_offset = 0):
   # select one of servos to be home position so the tentacle strings dont conflict
   rand_off_servo = random.randint(0, len(upper_ranges)-1)
   unique_numbers[rand_off_servo] = Gripper.home_sequence[0][rand_off_servo]
+  
+  print(f"random tentacle pose: {unique_numbers}")
+  
+  servo_amount = []
+  for min, max, rand in zip(Gripper.min_values, Gripper.max_values, unique_numbers):
+    print(min, max, rand)
+    servo_amount.append(1-((rand-min)/(max-min)))
 
-  return tuple(unique_numbers)
+  return tuple(unique_numbers), servo_amount
 
 def SetDriveMode(gripper_obj, drive_mode):
   for servo_id, servo in gripper_obj.servos.items():
@@ -253,8 +261,8 @@ def curve_point_to_mid(val, radius = 7.35, length = 240):
   return -1*m*val + radius
 
 MIDPOINT_OFFSET = {
-  '211422062075': (1, 1),
-  '211222063916': (0, -1),
+  '211422062075': (0, -1),
+  '211222063916': (1, 1),
 }
 
 def euclidean_distance_3d_numpy(point1, point2):
@@ -295,6 +303,72 @@ def compare_curve_pair(curve_1, curve_2):
   
   squared_errors = np.sum((resample_1 - resample_2) ** 2, axis=1)
   rmse = np.sqrt(np.mean(squared_errors))
+  
+def removeGrooves(serial, xyz_points):
+  axis_index, offset_direction = MIDPOINT_OFFSET[serial]
+  peaks_indices, _ = find_peaks(xyz_points[:, axis_index])
+  
+  result = xyz_points.copy()
+
+  for i0, i1 in zip(peaks_indices[:-1], peaks_indices[1:]):
+    v0 = xyz_points[i0]
+    v1 = xyz_points[i1]
+
+    x = np.arange(i0, i1 + 1)
+    result[i0:i1 + 1] = np.linspace(v0, v1, len(x))
+  
+  return result
+
+def average_curves(curves, num_points=None):
+    """
+    Average multiple 3D curves into a single representative curve.
+    
+    Parameters:
+    -----------
+    curves : list of np.ndarray
+        List of arrays, each with shape (n_i, 3) representing 3D points
+    num_points : int, optional
+        Number of points in the output curve. If None, uses the maximum
+        number of points from input curves.
+    
+    Returns:
+    --------
+    np.ndarray
+        Averaged curve with shape (num_points, 3)
+    
+    Example:
+    --------
+    >>> curve1 = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2]])
+    >>> curve2 = np.array([[0, 0.5, 0], [1, 1.5, 1], [2, 2.5, 2]])
+    >>> avg = average_curves([curve1, curve2])
+    """
+    if not curves:
+        raise ValueError("At least one curve must be provided")
+    
+    # Determine output length
+    if num_points is None:
+        num_points = max(len(c) for c in curves)
+    
+    # Resample all curves to same length
+    resampled = []
+    for curve in curves:
+        if len(curve) < 2:
+            raise ValueError("Each curve must have at least 2 points")
+        
+        # Parameterize by arc length approximation (index-based)
+        t_original = np.linspace(0, 1, len(curve))
+        t_new = np.linspace(0, 1, num_points)
+        
+        # Interpolate each dimension
+        interpolator = interp1d(t_original, curve, axis=0, kind='linear')
+        resampled_curve = interpolator(t_new)
+        resampled.append(resampled_curve)
+    
+    # Average across all curves
+    resampled = np.array(resampled)  # Shape: (n_curves, num_points, 3)
+    averaged = np.mean(resampled, axis=0)  # Shape: (num_points, 3)
+    
+    return averaged
   
 # ---------- Non-blocking visualization ----------
 class Open3DVisualizer:
@@ -362,6 +436,8 @@ def main(gripper_config):
     "validate fitted centerpath (custom resampling)",
     "validate fitted centerpath (overlap distance resampling)",
     "test equal width tentacle",
+    "worse case servo pairs",
+    "fit plane and error",
   ]
   display_message = "Select process to run:\n"
   for index, option in enumerate(options):
@@ -1388,7 +1464,7 @@ def main(gripper_config):
       setDriveTime(gripper, 1500)
       
       
-      RMSE_RES_PATH = "/home/anyone/Documents/masters/tenticle/rmse_res.json"
+      RMSE_RES_PATH = "/home/anyone/Documents/masters/tenticle/rmse_res_with_servo_4.json"
       
       saved_rmse_res = []
       if os.path.exists(RMSE_RES_PATH):
@@ -1414,13 +1490,15 @@ def main(gripper_config):
       
       visualizer = Open3DVisualizer()
       
-      num_iteration = 100
+      num_iteration = 200
       for iteration in range(num_iteration):
         print(f"\n=== Iteration {iteration + 1}/{num_iteration} ===")
         
         gripper.home()
         time.sleep(0.05)
-        gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        rand_gripper_poses, rand_servo_amount = GetRandTentaclePoses(gripper, max_offset=800)
+        print(f"rand_servo_amount: {rand_servo_amount}")
+        gripper.move(rand_gripper_poses)
         time.sleep(0.05)
 
         all_frames = tentacle_fit.get_frames()
@@ -1452,8 +1530,8 @@ def main(gripper_config):
             coord_copy = copy.deepcopy(coord)
             if coord_index > 0:
               curr_curve_length += euclidean_distance_3d_numpy(curve_points[coord_index-1], coord_copy)
-            # coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=11, length=250)
-            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * 15
+            coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * curve_point_to_mid(curr_curve_length, radius=10.5, length=250)
+            # coord_copy[axis_index] = coord_copy[axis_index] + offset_direction * 15
             adjusted_curve.append(coord_copy)
           curve_points = np.array(adjusted_curve)
           
@@ -1461,7 +1539,7 @@ def main(gripper_config):
           
         all_rmse_data = tentacle_fit.compareFittedCurves(offset_aligned)
         for rmse_data in all_rmse_data.values():
-          rmse, [resampled_1, resampled_2] = rmse_data
+          rmse, [resampled_1, resampled_2], length_lim = rmse_data
           count = 0
           curve_meshs_array = []
           for curve_points in [resampled_1, resampled_2]:
@@ -1474,7 +1552,7 @@ def main(gripper_config):
             
             count += 1
           
-          axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
+          # axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
           # all_items = [pcd, axis] + curve_meshs_array
           # o3d.visualization.draw_geometries(all_items)
           
@@ -1485,6 +1563,8 @@ def main(gripper_config):
 
           saved_rmse_res.append({
             "rmse": rmse,
+            "servo_pull": rand_servo_amount,
+            "length_lim": length_lim,
           })
 
         try:
@@ -1511,7 +1591,16 @@ def main(gripper_config):
       while True:
         gripper.home()
         time.sleep(0.05)
-        gripper.move(GetRandTentaclePoses(gripper, max_offset=800))
+        rand_gripper_poses, rand_servo_amount = GetRandTentaclePoses(gripper, max_offset=800)
+        print(f"rand servo pose: {rand_gripper_poses}")
+        print(f"rand_servo_amount: {rand_servo_amount}")
+        
+        max_vals = gripper.max_values
+        max_vals[0] = gripper.min_values[0]
+        # max_vals[2] = gripper.min_values[2]
+        
+        print("min vals", max_vals)
+        gripper.move(max_vals)
         time.sleep(0.05)
 
         all_frames = tentacle_fit.get_frames()
@@ -1531,24 +1620,35 @@ def main(gripper_config):
         all_medial_xyz, medial_xyz_obj = tentacle_fit.getTentacleMedialXYZ(use_longest_path=True)
         
         cumulative_shifted_medial_xyz = []
+        no_groove_all_medial_xyz = []
+        
         count = 0
+        
         for serial, medial_xyz in medial_xyz_obj.items():
           # if count != 0: continue
+          medial_xyz = removeGrooves(serial, medial_xyz)
+          no_groove_all_medial_xyz.append(removeGrooves)
+          
           axis_index, offset_direction = MIDPOINT_OFFSET[serial]
           print(axis_index, offset_direction)
           medial_xyz[:, axis_index] += offset_direction * 12
           print(serial, medial_xyz.shape)
           cumulative_shifted_medial_xyz.append(medial_xyz)
           count += 1
+        # print(len(cumulative_shifted_medial_xyz))
+        # avg_cumulative_shifted_medial_xyz = average_curves(cumulative_shifted_medial_xyz)
         cumulative_shifted_medial_xyz = np.concatenate(cumulative_shifted_medial_xyz, axis=0)
         print(cumulative_shifted_medial_xyz.shape)
         
         sorted_indices = np.argsort(cumulative_shifted_medial_xyz[:, 2])
         ordered_all_medial_xyz = cumulative_shifted_medial_xyz[sorted_indices]
+        for xyz in ordered_all_medial_xyz:
+          print(xyz)
         # ordered_all_medial_xyz = tentacle_fit.order_points_by_distance(cumulative_shifted_medial_xyz)
         print(ordered_all_medial_xyz.shape)
+        ordered_all_medial_xyz = ordered_all_medial_xyz[::10]
         
-        fitted_curve_points, _ = tentacle_fit.fitPointsToCurve(ordered_all_medial_xyz, num_samples=200)
+        fitted_curve_points, _ = tentacle_fit.fitPointsToCurve(ordered_all_medial_xyz, num_coeffs=4, num_samples=200)
         
         # # longest medial path
         N = len(ordered_all_medial_xyz)
@@ -1559,7 +1659,7 @@ def main(gripper_config):
           for i in range(N)
         ]
         medial_rgb = o3d.utility.Vector3dVector(colors)
-        all_medial_meshs = draw_spheres(ordered_all_medial_xyz, medial_rgb, show=False, radius=0.5)
+        all_medial_meshs = draw_spheres(ordered_all_medial_xyz, medial_rgb, show=False, radius=1)
         
         # # longest medial path
         N = len(fitted_curve_points)
@@ -1574,11 +1674,63 @@ def main(gripper_config):
         
         
         axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=20)
-        all_items = [axis, pcd] + all_medial_meshs
+        all_items = [axis, pcd] + all_medial_meshs + curve_meshs
         o3d.visualization.draw_geometries(all_items)
-        
-        
+    
+    case 16:
+      gripper = Gripper(gripper_config)
+      TIME_BASED_DRIVE = 4
+      SetDriveMode(gripper, TIME_BASED_DRIVE)
+      setDriveTime(gripper, 1500)
 
+      num_iteration = 200
+      gripper.home()
+      time.sleep(0.05)
+      rand_gripper_poses, rand_servo_amount = GetRandTentaclePoses(gripper, max_offset=800)
+      print(f"rand servo pose: {rand_gripper_poses}")
+      print(f"rand_servo_amount: {rand_servo_amount}")
+      
+      max_vals = gripper.max_values
+      max_vals[2] = gripper.min_values[2]
+      # max_vals[2] = gripper.min_values[2]
+      
+      print("min vals", max_vals)
+      gripper.move(max_vals)
+      time.sleep(0.05)
+    
+    case 17:
+      def fit_plane(points):
+        points = np.asarray(points)
+        A = np.column_stack((points[:, 0], points[:, 1], np.ones(len(points))))
+        B = -points[:, 2]
+        coeffs, _, _, _ = np.linalg.lstsq(A, B, rcond=None)
+        a, b, c = coeffs
+        return np.array([a, b, 1.0, c])
+
+      def point_to_plane_distance(plane, points):
+        A, B, C, D = plane
+        points = np.asarray(points)
+
+        num = np.abs(A*points[:,0] + B*points[:,1] + C*points[:,2] + D)
+        denom = np.sqrt(A*A + B*B + C*C)
+
+        return num / denom  # mm if inputs are mm
+
+      # Example: synthetic points on a plane with noise
+      np.random.seed(0)
+      points = np.array([[x, y, 1000 + np.random.normal(0, 2)]
+        for x in range(10)
+        for y in range(10)]
+      )
+
+      plane = fit_plane(points)
+      errors = point_to_plane_distance(plane, points)
+
+      print("Mean error (mm):", np.mean(errors))
+      print("RMSE (mm):", np.sqrt(np.mean(errors**2)))
+      print("Max error (mm):", np.max(errors))
+
+      
 if __name__ == "__main__":
   config = pydantic.parse_file_as(
     path="/home/anyone/Documents/masters/tenticle/tentacle_configs/gripper_config.json",
