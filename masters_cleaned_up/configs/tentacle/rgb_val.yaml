@@ -1,0 +1,7 @@
+MODEL:
+  WEIGHTS: "/home/anyone/Documents/masters/outputs/tentacle-single/model_final.pth"
+  ROI_HEADS:
+    NUM_CLASSES: 1
+    SCORE_THRESH_TEST: 0.2
+  DEVICE:
+    "cuda"

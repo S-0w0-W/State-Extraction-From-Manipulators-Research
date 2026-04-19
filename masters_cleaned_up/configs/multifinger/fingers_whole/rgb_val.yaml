@@ -1,0 +1,7 @@
+MODEL:
+  WEIGHTS: "/home/anyone/Documents/masters/object_detection/outputs/multifinger-whole/model_final.pth"
+  ROI_HEADS:
+    NUM_CLASSES: 4
+    SCORE_THRESH_TEST: 0.85
+  DEVICE:
+    "cuda"

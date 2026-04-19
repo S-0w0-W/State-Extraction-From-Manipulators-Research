@@ -1,0 +1,23 @@
+{
+  "name": "multifinger-whole",
+  "config": "/home/anyone/Documents/masters/masters_cleaned_up/configs/multifinger/fingers_whole/rgb.yaml",
+  "use_config": "/home/anyone/Documents/masters/masters_cleaned_up/configs/multifinger/fingers_whole/rgb_val.yaml",
+  "datasets": [
+    {
+      "name": "blue_grey_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/blue_grey_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/blue_grey_corner_seg/train"
+    },
+    {
+      "name": "red_blue_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/red_blue_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/red_blue_corner_seg/train"
+    },
+    {
+      "name": "yellow_red_corner_seg",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/yellow_red_corner_seg/train"
+    }
+  ],
+  "class_names": ["Blue", "Gray", "Red", "Yellow"]
+}

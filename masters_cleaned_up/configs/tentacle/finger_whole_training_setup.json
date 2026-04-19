@@ -1,0 +1,18 @@
+{
+  "name": "tentacle-single",
+  "config": "/home/anyone/Documents/masters/object_detection/configs/tentacle/rgb.yaml",
+  "use_config": "/home/anyone/Documents/masters/object_detection/configs/tentacle/rgb_val.yaml",
+  "datasets": [
+    {
+      "name": "top",
+      "annotation_path": "/home/anyone/Documents/masters/tenticle/tentacle_mask_res/211222063916/tracked_masks.pt",
+      "images_path": "/home/anyone/Documents/masters/tenticle/tentacle_mask_res/211222063916"
+    },
+    {
+      "name": "side",
+      "annotation_path": "/home/anyone/Documents/masters/tenticle/tentacle_mask_res/211422062075/tracked_masks.pt",
+      "images_path": "/home/anyone/Documents/masters/tenticle/tentacle_mask_res/211422062075"
+    }
+  ],
+  "class_names": ["tentacle"]
+}

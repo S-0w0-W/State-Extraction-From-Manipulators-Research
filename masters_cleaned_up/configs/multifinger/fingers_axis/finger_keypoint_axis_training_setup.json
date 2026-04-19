@@ -1,0 +1,32 @@
+{
+  "name": "multifinger-keypoint-axis",
+  "config": "/home/anyone/Documents/masters/masters_cleaned_up/configs/multifinger/fingers_axis/rgb.yaml",
+  "use_config": "/home/anyone/Documents/masters/masters_cleaned_up/configs/multifinger/fingers_axis/rgb_val.yaml",
+  "datasets": [
+    {
+      "name": "finger_keypoint_axis_blue_gray",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/multi_finger_keypoint_skeleton.v1i.coco/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/multi_finger_keypoint_skeleton.v1i.coco/train"
+    },
+    {
+      "name": "finger_keypoint_axis_yellow_red",
+      "annotation_path": "/home/anyone/Documents/masters/object_detection/images/training/multi_finger_keypoint_skeleton.v2i.coco/train/_annotations.coco.json",
+      "images_path": "/home/anyone/Documents/masters/object_detection/images/training/multi_finger_keypoint_skeleton.v2i.coco/train"
+    }
+  ],
+  "keypoint_names": ["center", "in", "out", "up"],
+  "keypoint_colors": {
+    "center": [0,0,0],
+    "in": [1,0,0],
+    "out": [0,1,0],
+    "up": [0,0,1]
+  },
+  "axis_dimensions": {
+    "center":[0, 0, 0],
+    "in":[28, 0, 0],
+    "out":[0, 0, -32],
+    "up":[0, -25, 0]
+  },
+  "keypoint_flip_map": ["in", "out"],
+  "class_names": ["bot", "mid", "top"]
+}

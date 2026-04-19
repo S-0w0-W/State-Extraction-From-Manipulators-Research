@@ -1,0 +1,8 @@
+MODEL:
+  WEIGHTS: "/home/anyone/Documents/masters/object_detection/outputs/multifinger-keypoint-axis/model_final.pth"
+  ROI_HEADS:
+    NUM_CLASSES: 3
+    SCORE_THRESH_TEST: 0.9
+  KEYPOINT_ON: True
+  ROI_KEYPOINT_HEAD:
+    NUM_KEYPOINTS: 4

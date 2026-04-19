@@ -95,7 +95,7 @@ class MultiRealSenseCameras:
   def __init__(
     self,
   ):
-    self.devices = []
+    self.devices : list[RealSenseCamera] = []
   
   def initialise(self, resolution=(1280, 720), fps=30):
     ctx = rs.context()
